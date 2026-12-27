@@ -1,0 +1,14 @@
+[package]
+name = "opusrs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Safe pure-Rust RFC 6716 Opus (CELT-only) encoder, decoder, and Ogg Opus framing API"
+
+[dependencies]
+opusrs-core.workspace = true

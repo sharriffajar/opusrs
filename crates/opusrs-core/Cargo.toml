@@ -1,0 +1,13 @@
+[package]
+name = "opusrs-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-dependency pure-Rust RFC 6716 Opus range coder, TOC framing, Ogg Opus headers, and CELT core"
+
+[dependencies]
