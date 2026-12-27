@@ -341,3 +341,108 @@ pub unsafe extern "C" fn opusrs_decoder_decode_f32(
     }))
     .unwrap_or(-2)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct XorShift64(u64);
+    impl XorShift64 {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+    }
+
+    #[test]
+    fn capi_null_safety_and_round_trip() {
+        unsafe {
+            assert!(!opusrs_version().is_null());
+            assert_eq!(opusrs_toc_parse(0xF8, std::ptr::null_mut()), -1);
+            assert_eq!(opusrs_packet_frame_count(std::ptr::null(), 10), -1);
+            assert_eq!(opusrs_packet_duration_samples(std::ptr::null(), 10), -1);
+            assert_eq!(
+                opusrs_head_parse(std::ptr::null(), 0, std::ptr::null_mut()),
+                -1
+            );
+            opusrs_encoder_destroy(std::ptr::null_mut());
+            opusrs_decoder_destroy(std::ptr::null_mut());
+
+            let mut info = OpusrsTocInfo::default();
+            assert_eq!(opusrs_toc_parse(0xFC, &mut info), 0);
+            assert_eq!(info.config, 31);
+            assert_eq!(info.channels, 2);
+            assert_eq!(info.frame_samples_48k, 960);
+
+            let toc_byte = opusrs_toc_build(31, 1, 0);
+            assert_eq!(toc_byte, 0xFC);
+            assert_eq!(opusrs_toc_build(32, 0, 0), -1);
+
+            let enc = opusrs_encoder_create(1, 960, 128_000);
+            let dec = opusrs_decoder_create(1, 960);
+            assert!(!enc.is_null());
+            assert!(!dec.is_null());
+
+            let pcm_in = vec![0.1f32; 960];
+            let mut pkt = vec![0u8; 1500];
+            let pkt_len =
+                opusrs_encoder_encode_f32(enc, pcm_in.as_ptr(), 960, pkt.as_mut_ptr(), pkt.len());
+            assert!(pkt_len > 0);
+            let mut pcm_out = vec![0.0f32; 960];
+            let decoded = opusrs_decoder_decode_f32(
+                dec,
+                pkt.as_ptr(),
+                pkt_len as usize,
+                pcm_out.as_mut_ptr(),
+                960,
+            );
+            assert_eq!(decoded, 960);
+            assert!(pcm_out.iter().all(|v| v.is_finite()));
+
+            opusrs_encoder_destroy(enc);
+            opusrs_decoder_destroy(dec);
+        }
+    }
+
+    #[test]
+    fn capi_fuzz_malformed_inputs() {
+        let mut rng = XorShift64(0x1337_C0DE_5EED_CAFE);
+        let mut buf = Vec::with_capacity(200);
+        let mut toc_info = OpusrsTocInfo::default();
+        let mut head_info = OpusrsHeadInfo::default();
+        let mut pcm_out = vec![0.0f32; 5760 * 2];
+
+        unsafe {
+            let dec_m = opusrs_decoder_create(1, 960);
+            let dec_s = opusrs_decoder_create(2, 960);
+            assert!(!dec_m.is_null() && !dec_s.is_null());
+            for i in 0..5_000 {
+                let len = (rng.next_u64() % 180) as usize;
+                buf.clear();
+                for _ in 0..len {
+                    buf.push((rng.next_u64() & 0xFF) as u8);
+                }
+                if !buf.is_empty() {
+                    let _ = opusrs_toc_parse(buf[0], &mut toc_info);
+                }
+                let _ = opusrs_packet_frame_count(buf.as_ptr(), buf.len());
+                let _ = opusrs_packet_duration_samples(buf.as_ptr(), buf.len());
+                let _ = opusrs_head_parse(buf.as_ptr(), buf.len(), &mut head_info);
+                let dec = if i % 2 == 0 { dec_m } else { dec_s };
+                let _ = opusrs_decoder_decode_f32(
+                    dec,
+                    buf.as_ptr(),
+                    buf.len(),
+                    pcm_out.as_mut_ptr(),
+                    5760,
+                );
+            }
+            opusrs_decoder_destroy(dec_m);
+            opusrs_decoder_destroy(dec_s);
+        }
+    }
+}

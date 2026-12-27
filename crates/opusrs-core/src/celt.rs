@@ -62,63 +62,269 @@ pub fn build_celt_window_2n(frame_size: usize) -> Vec<f32> {
     w
 }
 
-/// Fast mixed-radix complex FFT supporting factors of 2, 3, and 5
-/// (covers all CELT `N/4` sizes: 30, 60, 120, 240).
-fn fft_complex(buf: &mut [(f32, f32)], inverse: bool) {
-    let n = buf.len();
-    if n <= 1 {
-        return;
-    }
-    let radix = if n % 2 == 0 {
-        2
-    } else if n % 3 == 0 {
-        3
-    } else if n % 5 == 0 {
-        5
-    } else {
-        // Fallback direct DFT for any unexpected prime length.
-        let sign = if inverse { 1.0f32 } else { -1.0f32 };
-        let mut out = vec![(0.0f32, 0.0f32); n];
-        for (k, slot) in out.iter_mut().enumerate() {
-            let mut sum_r = 0.0f32;
-            let mut sum_i = 0.0f32;
-            for (m, &(br, bi)) in buf.iter().enumerate() {
-                let angle = sign * 2.0 * PI * (k * m) as f32 / n as f32;
-                let (s, c) = angle.sin_cos();
-                sum_r += br * c - bi * s;
-                sum_i += br * s + bi * c;
-            }
-            *slot = (sum_r, sum_i);
-        }
-        buf.copy_from_slice(&out);
-        return;
-    };
+const MAX_STACK_FFT: usize = 512;
 
-    let sub = n / radix;
-    let mut sub_buf = vec![(0.0f32, 0.0f32); sub];
-    let mut sub_res = vec![(0.0f32, 0.0f32); n];
-    for r in 0..radix {
-        for i in 0..sub {
-            sub_buf[i] = buf[i * radix + r];
+/// Precomputed stage metadata for an iterative Stockham mixed-radix FFT.
+#[derive(Debug, Clone)]
+struct FftStage {
+    radix: usize,
+    sub_len: usize,
+    m_outer: usize,
+    twiddle_offset: usize,
+}
+
+/// Precomputed Stockham autosort mixed-radix FFT plan (radices 4, 2, 3, 5).
+#[derive(Debug, Clone)]
+struct FftPlan {
+    n: usize,
+    stages: Vec<FftStage>,
+    twiddles: Vec<(f32, f32)>,
+}
+
+impl FftPlan {
+    fn new(n: usize) -> Self {
+        let mut stages = Vec::new();
+        let mut twiddles = Vec::new();
+        let mut rem = n;
+        let mut sub_len = 1usize;
+        while rem > 1 {
+            let radix = if rem % 4 == 0 {
+                4
+            } else if rem % 2 == 0 {
+                2
+            } else if rem % 3 == 0 {
+                3
+            } else if rem % 5 == 0 {
+                5
+            } else {
+                // Unexpected prime factor: handled by direct DFT fallback in `execute`.
+                stages.clear();
+                twiddles.clear();
+                break;
+            };
+            let m_outer = rem;
+            let twiddle_offset = twiddles.len();
+            let span = radix * sub_len;
+            for t in 0..sub_len {
+                for r in 1..radix {
+                    let angle = -2.0 * PI * (r * t) as f32 / span as f32;
+                    let (s, c) = angle.sin_cos();
+                    twiddles.push((c, s));
+                }
+            }
+            stages.push(FftStage {
+                radix,
+                sub_len,
+                m_outer,
+                twiddle_offset,
+            });
+            sub_len = span;
+            rem /= radix;
         }
-        fft_complex(&mut sub_buf, inverse);
-        sub_res[r * sub..(r + 1) * sub].copy_from_slice(&sub_buf);
+        Self {
+            n,
+            stages,
+            twiddles,
+        }
     }
 
-    let sign = if inverse { 1.0f32 } else { -1.0f32 };
-    for k in 0..sub {
-        for r in 0..radix {
-            let idx = k + r * sub;
-            let mut sum_r = 0.0f32;
-            let mut sum_i = 0.0f32;
-            for m in 0..radix {
-                let (vr, vi) = sub_res[m * sub + k];
-                let angle = sign * 2.0 * PI * (idx * m) as f32 / n as f32;
-                let (s, c) = angle.sin_cos();
-                sum_r += vr * c - vi * s;
-                sum_i += vr * s + vi * c;
+    fn execute(&self, buf: &mut [(f32, f32)]) {
+        let n = self.n;
+        debug_assert_eq!(buf.len(), n);
+        if n <= 1 {
+            return;
+        }
+        if self.stages.is_empty() {
+            // Fallback direct DFT for unexpected prime lengths.
+            let mut out = vec![(0.0f32, 0.0f32); n];
+            for (k, slot) in out.iter_mut().enumerate() {
+                let mut sum_r = 0.0f32;
+                let mut sum_i = 0.0f32;
+                for (m, &(br, bi)) in buf.iter().enumerate() {
+                    let angle = -2.0 * PI * (k * m) as f32 / n as f32;
+                    let (s, c) = angle.sin_cos();
+                    sum_r += br * c - bi * s;
+                    sum_i += br * s + bi * c;
+                }
+                *slot = (sum_r, sum_i);
             }
-            buf[idx] = (sum_r, sum_i);
+            buf.copy_from_slice(&out);
+            return;
+        }
+
+        if n <= MAX_STACK_FFT {
+            let mut scratch = [(0.0f32, 0.0f32); MAX_STACK_FFT];
+            let swapped = self.execute_stages(buf, &mut scratch[..n]);
+            if swapped {
+                buf.copy_from_slice(&scratch[..n]);
+            }
+        } else {
+            let mut scratch = vec![(0.0f32, 0.0f32); n];
+            let swapped = self.execute_stages(buf, &mut scratch);
+            if swapped {
+                buf.copy_from_slice(&scratch);
+            }
+        }
+    }
+
+    fn execute_stages(&self, a: &mut [(f32, f32)], b: &mut [(f32, f32)]) -> bool {
+        let mut src_is_a = true;
+        for stage in &self.stages {
+            let (src, dst) = if src_is_a {
+                (&*a, &mut *b)
+            } else {
+                (&*b, &mut *a)
+            };
+            self.run_stage(stage, src, dst);
+            src_is_a = !src_is_a;
+        }
+        !src_is_a
+    }
+
+    #[inline]
+    fn run_stage(&self, stage: &FftStage, src: &[(f32, f32)], dst: &mut [(f32, f32)]) {
+        const S3: f32 = -0.866_025_4; // -sin(2*PI/3)
+        const C5_1: f32 = 0.309_017; // cos(2*PI/5)
+        const C5_2: f32 = -0.809_017; // cos(4*PI/5)
+        const S5_1: f32 = -0.951_056_5; // -sin(2*PI/5)
+        const S5_2: f32 = -0.587_785_24; // -sin(4*PI/5)
+
+        let l = stage.sub_len;
+        let m = stage.m_outer;
+        let p = m / stage.radix;
+        let tw = &self.twiddles[stage.twiddle_offset..];
+
+        match stage.radix {
+            2 => {
+                for (t, &(wr, wi)) in tw.iter().enumerate().take(l) {
+                    let src_base = t * m;
+                    let dst0 = t * p;
+                    let dst1 = (t + l) * p;
+                    for g in 0..p {
+                        let (a_r, a_i) = src[src_base + g];
+                        let (b_r, b_i) = src[src_base + g + p];
+                        let t_r = b_r * wr - b_i * wi;
+                        let t_i = b_r * wi + b_i * wr;
+                        dst[dst0 + g] = (a_r + t_r, a_i + t_i);
+                        dst[dst1 + g] = (a_r - t_r, a_i - t_i);
+                    }
+                }
+            }
+            3 => {
+                for t in 0..l {
+                    let (w1r, w1i) = tw[t * 2];
+                    let (w2r, w2i) = tw[t * 2 + 1];
+                    let src_base = t * m;
+                    let dst0 = t * p;
+                    let dst1 = (t + l) * p;
+                    let dst2 = (t + 2 * l) * p;
+                    for g in 0..p {
+                        let (v0r, v0i) = src[src_base + g];
+                        let (b1r, b1i) = src[src_base + g + p];
+                        let (b2r, b2i) = src[src_base + g + 2 * p];
+                        let v1r = b1r * w1r - b1i * w1i;
+                        let v1i = b1r * w1i + b1i * w1r;
+                        let v2r = b2r * w2r - b2i * w2i;
+                        let v2i = b2r * w2i + b2i * w2r;
+                        let sr = v1r + v2r;
+                        let si = v1i + v2i;
+                        let dr = v1r - v2r;
+                        let di = v1i - v2i;
+                        let mr = v0r - 0.5 * sr;
+                        let mi = v0i - 0.5 * si;
+                        dst[dst0 + g] = (v0r + sr, v0i + si);
+                        dst[dst1 + g] = (mr - S3 * di, mi + S3 * dr);
+                        dst[dst2 + g] = (mr + S3 * di, mi - S3 * dr);
+                    }
+                }
+            }
+            4 => {
+                for t in 0..l {
+                    let (w1r, w1i) = tw[t * 3];
+                    let (w2r, w2i) = tw[t * 3 + 1];
+                    let (w3r, w3i) = tw[t * 3 + 2];
+                    let src_base = t * m;
+                    let dst0 = t * p;
+                    let dst1 = (t + l) * p;
+                    let dst2 = (t + 2 * l) * p;
+                    let dst3 = (t + 3 * l) * p;
+                    for g in 0..p {
+                        let (v0r, v0i) = src[src_base + g];
+                        let (b1r, b1i) = src[src_base + g + p];
+                        let (b2r, b2i) = src[src_base + g + 2 * p];
+                        let (b3r, b3i) = src[src_base + g + 3 * p];
+                        let v1r = b1r * w1r - b1i * w1i;
+                        let v1i = b1r * w1i + b1i * w1r;
+                        let v2r = b2r * w2r - b2i * w2i;
+                        let v2i = b2r * w2i + b2i * w2r;
+                        let v3r = b3r * w3r - b3i * w3i;
+                        let v3i = b3r * w3i + b3i * w3r;
+                        let a_r = v0r + v2r;
+                        let a_i = v0i + v2i;
+                        let b_r = v0r - v2r;
+                        let b_i = v0i - v2i;
+                        let c_r = v1r + v3r;
+                        let c_i = v1i + v3i;
+                        let d_r = v1r - v3r;
+                        let d_i = v1i - v3i;
+                        dst[dst0 + g] = (a_r + c_r, a_i + c_i);
+                        dst[dst1 + g] = (b_r + d_i, b_i - d_r);
+                        dst[dst2 + g] = (a_r - c_r, a_i - c_i);
+                        dst[dst3 + g] = (b_r - d_i, b_i + d_r);
+                    }
+                }
+            }
+            5 => {
+                for t in 0..l {
+                    let (w1r, w1i) = tw[t * 4];
+                    let (w2r, w2i) = tw[t * 4 + 1];
+                    let (w3r, w3i) = tw[t * 4 + 2];
+                    let (w4r, w4i) = tw[t * 4 + 3];
+                    let src_base = t * m;
+                    let dst0 = t * p;
+                    let dst1 = (t + l) * p;
+                    let dst2 = (t + 2 * l) * p;
+                    let dst3 = (t + 3 * l) * p;
+                    let dst4 = (t + 4 * l) * p;
+                    for g in 0..p {
+                        let (v0r, v0i) = src[src_base + g];
+                        let (b1r, b1i) = src[src_base + g + p];
+                        let (b2r, b2i) = src[src_base + g + 2 * p];
+                        let (b3r, b3i) = src[src_base + g + 3 * p];
+                        let (b4r, b4i) = src[src_base + g + 4 * p];
+                        let v1r = b1r * w1r - b1i * w1i;
+                        let v1i = b1r * w1i + b1i * w1r;
+                        let v2r = b2r * w2r - b2i * w2i;
+                        let v2i = b2r * w2i + b2i * w2r;
+                        let v3r = b3r * w3r - b3i * w3i;
+                        let v3i = b3r * w3i + b3i * w3r;
+                        let v4r = b4r * w4r - b4i * w4i;
+                        let v4i = b4r * w4i + b4i * w4r;
+                        let s1r = v1r + v4r;
+                        let s1i = v1i + v4i;
+                        let d1r = v1r - v4r;
+                        let d1i = v1i - v4i;
+                        let s2r = v2r + v3r;
+                        let s2i = v2i + v3i;
+                        let d2r = v2r - v3r;
+                        let d2i = v2i - v3i;
+                        dst[dst0 + g] = (v0r + s1r + s2r, v0i + s1i + s2i);
+                        let t1r = v0r + C5_1 * s1r + C5_2 * s2r;
+                        let t1i = v0i + C5_1 * s1i + C5_2 * s2i;
+                        let t2r = v0r + C5_2 * s1r + C5_1 * s2r;
+                        let t2i = v0i + C5_2 * s1i + C5_1 * s2i;
+                        let u1r = S5_1 * d1r + S5_2 * d2r;
+                        let u1i = S5_1 * d1i + S5_2 * d2i;
+                        let u2r = S5_2 * d1r - S5_1 * d2r;
+                        let u2i = S5_2 * d1i - S5_1 * d2i;
+                        dst[dst1 + g] = (t1r - u1i, t1i + u1r);
+                        dst[dst4 + g] = (t1r + u1i, t1i - u1r);
+                        dst[dst2 + g] = (t2r - u2i, t2i + u2r);
+                        dst[dst3 + g] = (t2r + u2i, t2i - u2r);
+                    }
+                }
+            }
+            _ => unreachable!(),
         }
     }
 }
@@ -129,8 +335,9 @@ pub struct CeltMdct {
     n: usize,
     n2: usize,
     window: Vec<f32>,
-    twiddle_c: Vec<f32>,
-    twiddle_s: Vec<f32>,
+    pre_twiddle: Vec<(f32, f32)>,
+    post_twiddle: Vec<(f32, f32)>,
+    fft_plan: FftPlan,
 }
 
 impl CeltMdct {
@@ -142,22 +349,27 @@ impl CeltMdct {
             ));
         }
         let n2 = n / 2;
-        let n4 = n / 4;
         let window = build_celt_window_2n(n);
-        let mut twiddle_c = Vec::with_capacity(n4);
-        let mut twiddle_s = Vec::with_capacity(n4);
-        for k in 0..n4 {
-            let angle = 2.0 * PI * (k as f32 + 0.125) / n as f32;
-            let (s, c) = angle.sin_cos();
-            twiddle_c.push(c);
-            twiddle_s.push(s);
+        let scale = (2.0 / n as f32).sqrt();
+        let mut pre_twiddle = Vec::with_capacity(n2);
+        let mut post_twiddle = Vec::with_capacity(n2);
+        for j in 0..n2 {
+            let pre_ang = -PI * j as f32 / n as f32;
+            let (ps, pc) = pre_ang.sin_cos();
+            pre_twiddle.push((pc, ps));
+
+            let post_ang = -PI * (j as f32 + 0.25) / n as f32;
+            let (qs, qc) = post_ang.sin_cos();
+            post_twiddle.push((qc * scale, qs * scale));
         }
+        let fft_plan = FftPlan::new(n2);
         Ok(Self {
             n,
             n2,
             window,
-            twiddle_c,
-            twiddle_s,
+            pre_twiddle,
+            post_twiddle,
+            fft_plan,
         })
     }
 
@@ -173,6 +385,44 @@ impl CeltMdct {
         &self.window
     }
 
+    /// Orthogonal length-`N` DCT-IV via a single length-`N/2` complex FFT with cached twiddles.
+    #[inline]
+    fn dct4_ortho(&self, input_n: &[f32], output_n: &mut [f32]) {
+        let n = self.n;
+        let n2 = self.n2;
+        if n2 <= MAX_STACK_FFT {
+            let mut z = [(0.0f32, 0.0f32); MAX_STACK_FFT];
+            self.dct4_ortho_buf(input_n, output_n, &mut z[..n2], n);
+        } else {
+            let mut z = vec![(0.0f32, 0.0f32); n2];
+            self.dct4_ortho_buf(input_n, output_n, &mut z, n);
+        }
+    }
+
+    #[inline]
+    fn dct4_ortho_buf(
+        &self,
+        input_n: &[f32],
+        output_n: &mut [f32],
+        z: &mut [(f32, f32)],
+        n: usize,
+    ) {
+        let n2 = self.n2;
+        for j in 0..n2 {
+            let a = input_n[2 * j];
+            let b = input_n[n - 1 - 2 * j];
+            let (cr, ci) = self.pre_twiddle[j];
+            z[j] = (a * cr - b * ci, a * ci + b * cr);
+        }
+        self.fft_plan.execute(z);
+        for j in 0..n2 {
+            let (zr, zi) = z[j];
+            let (qr, qi) = self.post_twiddle[j];
+            output_n[2 * j] = zr * qr - zi * qi;
+            output_n[n - 1 - 2 * j] = -(zr * qi + zi * qr);
+        }
+    }
+
     /// Forward MDCT from `2*N` pre-windowed time samples to `N` spectral coefficients.
     ///
     /// Scaling is orthogonal so `IMDCT(MDCT(x_w))` reproduces the TDAC-folded `x_w` directly.
@@ -182,49 +432,32 @@ impl CeltMdct {
 
         let n = self.n;
         let n2 = self.n2;
-        let scale = (2.0 / n as f32).sqrt();
 
-        // Shift by N/2 with sign flip on wrap so the kernel becomes standard DCT-IV:
-        //   X[k] = scale * sum_{p=0}^{2N-1} s[p] * cos(PI/N * (p + 0.5) * (k + 0.5))
-        let mut s = vec![0.0f32; 2 * n];
+        // Fold 2N -> N directly without allocating intermediate `s` buffer:
+        //   s[p] = -input_2n[p + 3*N/2]  for p in 0..N/2
+        //   s[p] =  input_2n[p - N/2]    for p in N/2..2N
+        //   f[p] = s[p] - s[2N - 1 - p]  for p in 0..N
+        let mut fold_stack = [0.0f32; MAX_STACK_FFT * 2];
+        let mut fold_heap;
+        let f: &mut [f32] = if n <= MAX_STACK_FFT * 2 {
+            &mut fold_stack[..n]
+        } else {
+            fold_heap = vec![0.0f32; n];
+            &mut fold_heap
+        };
+
         for p in 0..n2 {
-            s[p] = -input_2n[p + 3 * n2];
+            let s_p = -input_2n[p + 3 * n2];
+            let s_q = input_2n[3 * n2 - 1 - p];
+            f[p] = s_p - s_q;
         }
-        s[n2..(2 * n)].copy_from_slice(&input_2n[..(2 * n - n2)]);
-        let mut f = vec![0.0f32; n];
-        for p in 0..n {
-            f[p] = s[p] - s[2 * n - 1 - p];
+        for p in n2..n {
+            let s_p = input_2n[p - n2];
+            let s_q = input_2n[3 * n2 - 1 - p];
+            f[p] = s_p - s_q;
         }
 
-        // Split k into even (2j) and odd (2j+1) so each uses a length-N mixed-radix FFT.
-        let mut fft_even = vec![(0.0f32, 0.0f32); n];
-        let mut fft_odd = vec![(0.0f32, 0.0f32); n];
-        for p in 0..n {
-            let fp = f[p];
-            let ang_e = -PI * p as f32 / (2.0 * n as f32);
-            let (se, ce) = ang_e.sin_cos();
-            fft_even[p] = (fp * ce, fp * se);
-
-            let ang_o = -3.0 * PI * p as f32 / (2.0 * n as f32);
-            let (so, co) = ang_o.sin_cos();
-            fft_odd[p] = (fp * co, fp * so);
-        }
-        fft_complex(&mut fft_even, false);
-        fft_complex(&mut fft_odd, false);
-
-        for j in 0..n2 {
-            let k_e = 2 * j;
-            let ang_e = -PI * (k_e as f32 + 0.5) / (2.0 * n as f32);
-            let (se, ce) = ang_e.sin_cos();
-            let (re_e, im_e) = fft_even[j];
-            output_n[k_e] = scale * (re_e * ce - im_e * se);
-
-            let k_o = 2 * j + 1;
-            let ang_o = -PI * (k_o as f32 + 0.5) / (2.0 * n as f32);
-            let (so, co) = ang_o.sin_cos();
-            let (re_o, im_o) = fft_odd[j];
-            output_n[k_o] = scale * (re_o * co - im_o * so);
-        }
+        self.dct4_ortho(f, output_n);
     }
 
     /// Inverse MDCT from `N` spectral coefficients to `2*N` time samples (before synthesis window).
@@ -234,50 +467,24 @@ impl CeltMdct {
 
         let n = self.n;
         let n2 = self.n2;
-        let scale = (2.0 / n as f32).sqrt();
 
-        // IMDCT:
-        //   y[m] = scale * sum_{k=0}^{N-1} X[k] * cos(PI/N * (m + 0.5 + N/2) * (k + 0.5))
-        // Compute S[p] = sum_{k=0}^{N-1} X[k] * cos(PI/N * (p + 0.5) * (k + 0.5)) for p in 0..N
-        // using the exact same even/odd split with two length-N FFTs:
-        //   p = 2j:     exp(-i*PI*(2j+0.5)*k/N) = exp(-i*PI*k/(2N)) * exp(-i*2*PI*j*k/N)
-        //   p = 2j + 1: exp(-i*PI*(2j+1.5)*k/N) = exp(-i*3*PI*k/(2N)) * exp(-i*2*PI*j*k/N)
-        let mut fft_even = vec![(0.0f32, 0.0f32); n];
-        let mut fft_odd = vec![(0.0f32, 0.0f32); n];
-        for k in 0..n {
-            let xk = input_n[k];
-            let ang_e = -PI * k as f32 / (2.0 * n as f32);
-            let (se, ce) = ang_e.sin_cos();
-            fft_even[k] = (xk * ce, xk * se);
+        let mut g_stack = [0.0f32; MAX_STACK_FFT * 2];
+        let mut g_heap;
+        let g: &mut [f32] = if n <= MAX_STACK_FFT * 2 {
+            &mut g_stack[..n]
+        } else {
+            g_heap = vec![0.0f32; n];
+            &mut g_heap
+        };
 
-            let ang_o = -3.0 * PI * k as f32 / (2.0 * n as f32);
-            let (so, co) = ang_o.sin_cos();
-            fft_odd[k] = (xk * co, xk * so);
-        }
-        fft_complex(&mut fft_even, false);
-        fft_complex(&mut fft_odd, false);
-
-        let mut g = vec![0.0f32; n];
-        for j in 0..n2 {
-            let p_e = 2 * j;
-            let ang_e = -PI * (p_e as f32 + 0.5) / (2.0 * n as f32);
-            let (se, ce) = ang_e.sin_cos();
-            let (re_e, im_e) = fft_even[j];
-            g[p_e] = scale * (re_e * ce - im_e * se);
-
-            let p_o = 2 * j + 1;
-            let ang_o = -PI * (p_o as f32 + 0.5) / (2.0 * n as f32);
-            let (so, co) = ang_o.sin_cos();
-            let (re_o, im_o) = fft_odd[j];
-            g[p_o] = scale * (re_o * co - im_o * so);
-        }
+        self.dct4_ortho(input_n, g);
 
         // Expand DCT-IV g[0..N] to 2N IMDCT output using exact symmetries:
         //   Let h[p] = g[p] for p in 0..N, and h[2N - 1 - p] = -g[p].
         //   Then shift by N/2 with sign flip on wrap:
         //     output_2n[m] = h[m + N/2]          for m in 0..3N/2
         //     output_2n[m] = -h[m - 3N/2]        for m in 3N/2..2N
-        output_2n[..n2].copy_from_slice(&g[n2..(n2 + n2)]);
+        output_2n[..n2].copy_from_slice(&g[n2..n]);
         for (m, out) in output_2n.iter_mut().enumerate().take(3 * n2).skip(n2) {
             let p = 2 * n - 1 - (m + n2);
             *out = -g[p];
@@ -285,7 +492,6 @@ impl CeltMdct {
         for m in (3 * n2)..(2 * n) {
             output_2n[m] = -g[m - 3 * n2];
         }
-        let _ = (self.twiddle_c.len(), self.twiddle_s.len());
     }
 }
 
@@ -322,10 +528,11 @@ pub fn compute_band_energies(
         let end = edges[b + 1].min(coeffs.len());
         let mut sum = 1e-12f32;
         for &v in &coeffs[start..end] {
-            sum += v * v;
+            if v.is_finite() {
+                sum += v * v;
+            }
         }
-        energies[b] = 0.5 * sum.sqrt().max(1e-6).log2();
-        // Store full log2(norm) = log2(sqrt(sum)) clamped to [-24, 16]
+        // Store full log2(norm) = log2(sqrt(sum)) clamped to [-24, 16].
         energies[b] = sum.sqrt().max(1e-6).log2().clamp(-24.0, 16.0);
     }
     energies
@@ -520,6 +727,8 @@ pub struct CeltEncoder {
     edges: [usize; NB_BANDS_48K + 1],
     in_buf: Vec<Vec<f32>>,
     prev_energies: Vec<[f32; NB_BANDS_48K]>,
+    windowed_buf: Vec<f32>,
+    coeffs_buf: Vec<Vec<f32>>,
     frame_count: u64,
 }
 
@@ -556,6 +765,8 @@ impl CeltEncoder {
             edges,
             in_buf: vec![vec![0.0f32; 2 * n]; channels],
             prev_energies: vec![[-10.0f32; NB_BANDS_48K]; channels],
+            windowed_buf: vec![0.0f32; 2 * n],
+            coeffs_buf: vec![vec![0.0f32; n]; channels],
             frame_count: 0,
         })
     }
@@ -591,14 +802,13 @@ impl CeltEncoder {
 
         let n = self.frame_size;
         let window = self.mdct.window();
-        let mut coeffs = vec![vec![0.0f32; n]; self.channels];
-        let mut windowed = vec![0.0f32; 2 * n];
         let mut peak = 0.0f32;
 
         for ch in 0..self.channels {
             self.in_buf[ch].copy_within(n..2 * n, 0);
             for i in 0..n {
-                let s = pcm_interleaved[i * self.channels + ch];
+                let raw = pcm_interleaved[i * self.channels + ch];
+                let s = if raw.is_finite() { raw } else { 0.0 };
                 self.in_buf[ch][n + i] = s;
                 let a = s.abs();
                 if a > peak {
@@ -606,17 +816,23 @@ impl CeltEncoder {
                 }
             }
             for i in 0..(2 * n) {
-                windowed[i] = self.in_buf[ch][i] * window[i];
+                self.windowed_buf[i] = self.in_buf[ch][i] * window[i];
             }
-            self.mdct.forward(&windowed, &mut coeffs[ch]);
+            self.mdct
+                .forward(&self.windowed_buf, &mut self.coeffs_buf[ch]);
         }
 
         if self.channels == 2 {
-            let mut mid = vec![0.0f32; n];
-            let mut side = vec![0.0f32; n];
-            stereo_to_mid_side(&coeffs[0], &coeffs[1], &mut mid, &mut side);
-            coeffs[0] = mid;
-            coeffs[1] = side;
+            const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let (left_slice, right_slice) = self.coeffs_buf.split_at_mut(1);
+            let left = &mut left_slice[0];
+            let right = &mut right_slice[0];
+            for i in 0..n {
+                let l = left[i];
+                let r = right[i];
+                left[i] = (l + r) * INV_SQRT2;
+                right[i] = (l - r) * INV_SQRT2;
+            }
         }
 
         // Compute target payload bytes for this frame (excluding TOC byte).
@@ -634,11 +850,11 @@ impl CeltEncoder {
 
             // Coarse & fine energies for each channel (or mid/side).
             let fine_bits = if target_bytes >= 120 { 3 } else { 2 };
-            let mut energies = vec![[0.0f32; NB_BANDS_48K]; self.channels];
-            let mut q_energies = vec![[0.0f32; NB_BANDS_48K]; self.channels];
+            let mut energies = [[0.0f32; NB_BANDS_48K]; 2];
+            let mut q_energies = [[0.0f32; NB_BANDS_48K]; 2];
 
             for ch in 0..self.channels {
-                energies[ch] = compute_band_energies(&coeffs[ch], &self.edges);
+                energies[ch] = compute_band_energies(&self.coeffs_buf[ch], &self.edges);
                 q_energies[ch] = encode_coarse_energies(
                     &mut enc,
                     &energies[ch],
@@ -648,16 +864,16 @@ impl CeltEncoder {
             }
             for ch in 0..self.channels {
                 encode_fine_energies(&mut enc, &energies[ch], &mut q_energies[ch], fine_bits);
-                normalize_bands(&mut coeffs[ch], &self.edges, &q_energies[ch]);
+                normalize_bands(&mut self.coeffs_buf[ch], &self.edges, &q_energies[ch]);
             }
 
             // Allocate remaining bit budget across channels and bands for shape coding.
             let remaining = (enc.bits_remaining() - 16).max(0);
             let ch_budgets = if self.channels == 2 {
                 let mid_b = (remaining * 2) / 3;
-                vec![mid_b, remaining - mid_b]
+                [mid_b, remaining - mid_b]
             } else {
-                vec![remaining]
+                [remaining, 0]
             };
 
             for ch in 0..self.channels {
@@ -671,7 +887,7 @@ impl CeltEncoder {
                     let end = self.edges[b + 1].min(n);
                     let levels = 1u32 << bpb;
                     let half = (levels / 2) as f32;
-                    for &v in &coeffs[ch][start..end] {
+                    for &v in &self.coeffs_buf[ch][start..end] {
                         let q = ((v * 0.8 + 1.0) * half)
                             .floor()
                             .clamp(0.0, (levels - 1) as f32) as u32;
@@ -710,6 +926,8 @@ pub struct CeltDecoder {
     edges: [usize; NB_BANDS_48K + 1],
     prev_out: Vec<Vec<f32>>,
     prev_energies: Vec<[f32; NB_BANDS_48K]>,
+    coeffs_buf: Vec<Vec<f32>>,
+    imdct_buf: Vec<f32>,
 }
 
 impl CeltDecoder {
@@ -736,6 +954,8 @@ impl CeltDecoder {
             edges,
             prev_out: vec![vec![0.0f32; n]; channels],
             prev_energies: vec![[-10.0f32; NB_BANDS_48K]; channels],
+            coeffs_buf: vec![vec![0.0f32; n]; channels],
+            imdct_buf: vec![0.0f32; 2 * n],
         })
     }
 
@@ -781,12 +1001,14 @@ impl CeltDecoder {
 
         let mut dec = RangeDecoder::new(frame);
         let silence = dec.dec_bit_logp(15) != 0;
-        let mut coeffs = vec![vec![0.0f32; n]; self.channels];
+        for ch_buf in &mut self.coeffs_buf {
+            ch_buf.fill(0.0);
+        }
 
         if !silence && frame.len() >= 4 {
             let intra = dec.dec_bit_logp(3) != 0;
             let fine_bits = if frame.len() >= 120 { 3 } else { 2 };
-            let mut q_energies = vec![[0.0f32; NB_BANDS_48K]; self.channels];
+            let mut q_energies = [[0.0f32; NB_BANDS_48K]; 2];
 
             for ch in 0..self.channels {
                 q_energies[ch] =
@@ -799,9 +1021,9 @@ impl CeltDecoder {
             let remaining = (dec.bits_remaining() - 16).max(0);
             let ch_budgets = if self.channels == 2 {
                 let mid_b = (remaining * 2) / 3;
-                vec![mid_b, remaining - mid_b]
+                [mid_b, remaining - mid_b]
             } else {
-                vec![remaining]
+                [remaining, 0]
             };
 
             for ch in 0..self.channels {
@@ -815,33 +1037,43 @@ impl CeltDecoder {
                     let end = self.edges[b + 1].min(n);
                     let levels = 1u32 << bpb;
                     let half = (levels / 2) as f32;
-                    for slot in &mut coeffs[ch][start..end] {
+                    for slot in &mut self.coeffs_buf[ch][start..end] {
                         let q = dec.dec_uint(levels);
                         *slot = ((q as f32 + 0.5) / half - 1.0) / 0.8;
                     }
                 }
-                denormalize_bands(&mut coeffs[ch], &self.edges, &q_energies[ch]);
+                denormalize_bands(&mut self.coeffs_buf[ch], &self.edges, &q_energies[ch]);
             }
         }
 
         if self.channels == 2 {
-            let mut left = vec![0.0f32; n];
-            let mut right = vec![0.0f32; n];
-            mid_side_to_stereo(&coeffs[0], &coeffs[1], &mut left, &mut right);
-            coeffs[0] = left;
-            coeffs[1] = right;
+            const INV_SQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+            let (left_slice, right_slice) = self.coeffs_buf.split_at_mut(1);
+            let mid = &mut left_slice[0];
+            let side = &mut right_slice[0];
+            for i in 0..n {
+                let m = mid[i];
+                let s = side[i];
+                mid[i] = (m + s) * INV_SQRT2;
+                side[i] = (m - s) * INV_SQRT2;
+            }
         }
 
         let window = self.mdct.window();
-        let mut imdct_out = vec![0.0f32; 2 * n];
         let mut pcm = vec![0.0f32; n * self.channels];
 
         for ch in 0..self.channels {
-            self.mdct.inverse(&coeffs[ch], &mut imdct_out);
+            self.mdct.inverse(&self.coeffs_buf[ch], &mut self.imdct_buf);
             for i in 0..n {
-                let sample = imdct_out[i] * window[i] + self.prev_out[ch][i];
-                pcm[i * self.channels + ch] = sample.clamp(-1.0, 1.0);
-                self.prev_out[ch][i] = imdct_out[n + i] * window[n + i];
+                let raw = self.imdct_buf[i] * window[i] + self.prev_out[ch][i];
+                let sample = if raw.is_finite() {
+                    raw.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                pcm[i * self.channels + ch] = sample;
+                let next = self.imdct_buf[n + i] * window[n + i];
+                self.prev_out[ch][i] = if next.is_finite() { next } else { 0.0 };
             }
         }
 
@@ -940,5 +1172,60 @@ mod tests {
         }
         let snr = compute_snr_db(&input[3 * n..8 * n], &output[3 * n + delay..8 * n + delay]);
         assert!(snr > 12.0, "CELT mono round-trip SNR too low: {snr:.2} dB");
+    }
+
+    #[test]
+    fn mdct_and_celt_edge_cases() {
+        // Silence, impulse, full-scale sine, and NaN/Inf sanitization.
+        let mut enc = CeltEncoder::new(1, FrameSize::Ms20, 128_000).unwrap();
+        let mut dec = CeltDecoder::new(1, FrameSize::Ms20).unwrap();
+        let n = enc.frame_size();
+
+        let silence = vec![0.0f32; n];
+        let pkt_sil = enc.encode_packet(&silence).unwrap();
+        let pcm_sil = dec.decode_packet(&pkt_sil).unwrap();
+        assert!(pcm_sil.iter().all(|v| v.is_finite() && v.abs() <= 1e-4));
+
+        let mut impulse = vec![0.0f32; n];
+        impulse[0] = 0.9;
+        let pkt_imp = enc.encode_packet(&impulse).unwrap();
+        let pcm_imp = dec.decode_packet(&pkt_imp).unwrap();
+        assert!(pcm_imp.iter().all(|v| v.is_finite()));
+
+        let full_sine: Vec<f32> = (0..n)
+            .map(|i| (2.0 * PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let pkt_full = enc.encode_packet(&full_sine).unwrap();
+        let pcm_full = dec.decode_packet(&pkt_full).unwrap();
+        assert!(pcm_full.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+
+        let mut bad = vec![0.0f32; n];
+        bad[0] = f32::NAN;
+        bad[1] = f32::INFINITY;
+        bad[2] = f32::NEG_INFINITY;
+        let pkt_bad = enc.encode_packet(&bad).unwrap();
+        let pcm_bad = dec.decode_packet(&pkt_bad).unwrap();
+        assert!(pcm_bad.iter().all(|v| v.is_finite()));
+
+        // Stereo mid/side energy conservation: E(L)+E(R) == E(M)+E(S).
+        let left: Vec<f32> = (0..n).map(|i| (i as f32 * 0.03).sin()).collect();
+        let right: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07 + 0.5).cos()).collect();
+        let mut mid = vec![0.0f32; n];
+        let mut side = vec![0.0f32; n];
+        stereo_to_mid_side(&left, &right, &mut mid, &mut side);
+        let e_lr: f64 = left
+            .iter()
+            .zip(right.iter())
+            .map(|(&l, &r)| (l as f64) * (l as f64) + (r as f64) * (r as f64))
+            .sum();
+        let e_ms: f64 = mid
+            .iter()
+            .zip(side.iter())
+            .map(|(&m, &s)| (m as f64) * (m as f64) + (s as f64) * (s as f64))
+            .sum();
+        assert!(
+            (e_lr - e_ms).abs() < 1e-3,
+            "energy mismatch: {e_lr} vs {e_ms}"
+        );
     }
 }

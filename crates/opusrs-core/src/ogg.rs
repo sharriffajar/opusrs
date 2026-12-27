@@ -129,6 +129,14 @@ impl OpusHead {
             ));
         }
         let channel_mapping = data[21..required].to_vec();
+        let max_mapped = stream_count as usize + coupled_count as usize;
+        for &ch_map in &channel_mapping {
+            if ch_map != 255 && (ch_map as usize) >= max_mapped {
+                return Err(OpusError::InvalidHeader(format!(
+                    "OpusHead channel mapping entry {ch_map} out of range 0..{max_mapped} (or 255)"
+                )));
+            }
+        }
         Ok(Self {
             version,
             channel_count,
@@ -263,20 +271,40 @@ fn read_u32_le(data: &[u8], pos: &mut usize) -> Result<u32, OpusError> {
     Ok(val)
 }
 
-/// Computes the standard Ogg CRC-32 (polynomial `0x04C11DB7`, MSB-first).
-pub fn ogg_crc32(data: &[u8]) -> u32 {
-    let mut crc = 0u32;
-    for &b in data {
-        crc ^= (b as u32) << 24;
-        for _ in 0..8 {
+/// Precomputed 256-entry table for RFC 3533 Ogg CRC-32 (polynomial `0x04C11DB7`, MSB-first).
+const OGG_CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = (i as u32) << 24;
+        let mut b = 0;
+        while b < 8 {
             if (crc & 0x8000_0000) != 0 {
                 crc = (crc << 1) ^ 0x04C1_1DB7;
             } else {
                 crc <<= 1;
             }
+            b += 1;
         }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+#[inline]
+fn ogg_crc32_update(mut crc: u32, data: &[u8]) -> u32 {
+    for &b in data {
+        let idx = ((crc >> 24) as u8 ^ b) as usize;
+        crc = (crc << 8) ^ OGG_CRC32_TABLE[idx];
     }
     crc
+}
+
+/// Computes the standard Ogg CRC-32 (polynomial `0x04C11DB7`, MSB-first).
+#[inline]
+pub fn ogg_crc32(data: &[u8]) -> u32 {
+    ogg_crc32_update(0, data)
 }
 
 /// Parsed Ogg page (RFC 3533).
@@ -338,6 +366,12 @@ pub fn parse_ogg_pages(data: &[u8]) -> Result<Vec<OggPage>, OpusError> {
             data[pos + 20],
             data[pos + 21],
         ]);
+        let stored_crc = u32::from_le_bytes([
+            data[pos + 22],
+            data[pos + 23],
+            data[pos + 24],
+            data[pos + 25],
+        ]);
         let n_segments = data[pos + 26] as usize;
         if pos + 27 + n_segments > data.len() {
             return Err(OpusError::Truncated);
@@ -353,6 +387,14 @@ pub fn parse_ogg_pages(data: &[u8]) -> Result<Vec<OggPage>, OpusError> {
         let body_end = body_start + body_len;
         if body_end > data.len() {
             return Err(OpusError::Truncated);
+        }
+        let mut computed_crc = ogg_crc32_update(0, &data[pos..pos + 22]);
+        computed_crc = ogg_crc32_update(computed_crc, &[0u8; 4]);
+        computed_crc = ogg_crc32_update(computed_crc, &data[pos + 26..body_end]);
+        if computed_crc != stored_crc {
+            return Err(OpusError::InvalidHeader(format!(
+                "Ogg page CRC-32 mismatch: expected {stored_crc:#010x}, computed {computed_crc:#010x}"
+            )));
         }
         let body = data[body_start..body_end].to_vec();
         pages.push(OggPage {
@@ -503,5 +545,78 @@ mod tests {
         assert_eq!(OpusTags::parse(&extracted[1]).unwrap(), tags);
         assert_eq!(extracted[2], pkts[0]);
         assert_eq!(extracted[3], pkts[1]);
+    }
+
+    #[test]
+    fn rejects_bad_ogg_crc32_and_truncated_headers() {
+        let head = OpusHead::new(1, 312, 48_000).unwrap();
+        let tags = OpusTags::new("opusrs", vec![]);
+        let pkts = vec![vec![0xF8, 1, 2, 3]];
+        let mut ogg = write_ogg_opus(&head, &tags, &pkts, 960, 0x1122_3344).unwrap();
+        assert!(parse_ogg_pages(&ogg).is_ok());
+        // Corrupt a body byte without updating CRC.
+        let last = ogg.len() - 1;
+        ogg[last] ^= 0xFF;
+        assert!(parse_ogg_pages(&ogg).is_err());
+
+        // Truncated page header and truncated segment table.
+        assert!(parse_ogg_pages(&ogg[..10]).is_err());
+        assert!(parse_ogg_pages(&ogg[..27]).is_err());
+    }
+
+    #[test]
+    fn ogg_lacing_255_continuation_segments() {
+        let head = OpusHead::new(2, 312, 48_000).unwrap();
+        let tags = OpusTags::new("opusrs", vec![]);
+        // Exact multiples and > 255 byte packets test lacing continuation logic.
+        let p255 = vec![0xFCu8; 255];
+        let p510 = vec![0xFDu8; 510];
+        let p600 = vec![0xFEu8; 600];
+        let pkts = vec![p255.clone(), p510.clone(), p600.clone()];
+        let ogg = write_ogg_opus(&head, &tags, &pkts, 960, 0x5566_7788).unwrap();
+        let pages = parse_ogg_pages(&ogg).unwrap();
+        let extracted = extract_ogg_packets(&pages);
+        assert_eq!(extracted.len(), 5);
+        assert_eq!(extracted[2], p255);
+        assert_eq!(extracted[3], p510);
+        assert_eq!(extracted[4], p600);
+        // 255-byte packet uses lacing [255, 0].
+        assert_eq!(pages[2].segments, vec![255, 0]);
+        // 510-byte packet uses lacing [255, 255, 0].
+        assert_eq!(pages[3].segments, vec![255, 255, 0]);
+        // 600-byte packet uses lacing [255, 255, 90].
+        assert_eq!(pages[4].segments, vec![255, 255, 90]);
+    }
+
+    #[test]
+    fn opus_head_edge_cases() {
+        // Mapping family 0 with 0 or 3 channels is invalid.
+        assert!(OpusHead::new(0, 0, 48_000).is_err());
+        assert!(OpusHead::new(3, 0, 48_000).is_err());
+        let mut raw = OpusHead::new(1, 312, 48_000).unwrap().to_bytes();
+        raw[9] = 0; // channel_count = 0
+        assert!(OpusHead::parse(&raw).is_err());
+        raw[9] = 3; // channel_count = 3 with family 0
+        assert!(OpusHead::parse(&raw).is_err());
+        // Truncated header
+        assert!(OpusHead::parse(&raw[..18]).is_err());
+        // Invalid major version
+        let mut bad_ver = OpusHead::new(1, 312, 48_000).unwrap().to_bytes();
+        bad_ver[8] = 0x10;
+        assert!(OpusHead::parse(&bad_ver).is_err());
+        // Mapping family 1 with invalid channel_mapping entry
+        let mut fam1 = vec![0u8; 24];
+        fam1[..8].copy_from_slice(b"OpusHead");
+        fam1[8] = 1;
+        fam1[9] = 3; // 3 channels
+        fam1[18] = 1; // mapping family 1
+        fam1[19] = 2; // stream_count
+        fam1[20] = 1; // coupled_count => max_mapped = 3
+        fam1[21] = 0;
+        fam1[22] = 1;
+        fam1[23] = 5; // out of range (neither < 3 nor 255)
+        assert!(OpusHead::parse(&fam1).is_err());
+        fam1[23] = 255; // silent channel is valid
+        assert!(OpusHead::parse(&fam1).is_ok());
     }
 }

@@ -4,12 +4,13 @@ use std::process::Command;
 use std::time::Instant;
 
 use opusrs::{
-    compute_snr_db, extract_ogg_packets, parse_ogg_pages, parse_packet, write_ogg_opus,
-    CeltDecoder, CeltEncoder, CeltMdct, FrameSize, OpusHead, OpusTags, RangeDecoder, RangeEncoder,
-    Toc, CELT_OVERLAP,
+    build_packet, compute_snr_db, extract_ogg_packets, parse_ogg_pages, parse_packet,
+    stereo_to_mid_side, write_ogg_opus, CeltDecoder, CeltEncoder, CeltMdct, FrameSize, OpusHead,
+    OpusTags, RangeDecoder, RangeEncoder, Toc, CELT_OVERLAP,
 };
 
-const FFMPEG_OPUS_TMP: &str = "/tmp/opusrs_libopus_interop.opus";
+const FFMPEG_OPUS_MONO_TMP: &str = "/tmp/opusrs_libopus_mono.opus";
+const FFMPEG_OPUS_STEREO_VBR_TMP: &str = "/tmp/opusrs_libopus_stereo_vbr.opus";
 const OPUSRS_OPUS_TMP: &str = "/tmp/opusrs_encoded_interop.opus";
 
 struct XorShift64(u64);
@@ -62,8 +63,42 @@ fn test_range_coder() -> bool {
             ok = false;
         }
     }
+    // Edge cases: small/large/max-bound ft, tail collision, zero/one-byte packets.
+    for &(val, ft) in &[
+        (0u32, 1u32),
+        (1, 2),
+        (254, 255),
+        (255, 256),
+        (65_534, 65_535),
+        (0, u32::MAX),
+        (u32::MAX - 1, u32::MAX),
+    ] {
+        let mut enc = RangeEncoder::new(32);
+        enc.enc_uint(val, ft);
+        let data = enc.done();
+        let mut dec = RangeDecoder::new(&data);
+        if dec.dec_uint(ft) != val || dec.has_error() {
+            ok = false;
+        }
+    }
+    for buf in [&[][..], &[0x00][..], &[0xFF][..]] {
+        let mut dec = RangeDecoder::new(buf);
+        let _ = dec.dec_bit_logp(15);
+        let _ = dec.dec_uint(32);
+        let _ = dec.dec_bits(5);
+    }
+    // Raw bits tail collision check.
+    let mut enc = RangeEncoder::new(1);
+    for _ in 0..8 {
+        enc.enc_uint(250, 255);
+        enc.enc_bits(0xFF, 8);
+    }
+    if !enc.has_error() || enc.done().len() != 1 {
+        ok = false;
+    }
+
     println!(
-        "[range-coder] 200 randomized round-trips: {}",
+        "[range-coder] 200 randomized + edge-case round-trips: {}",
         if ok { "PASS" } else { "FAIL" }
     );
     ok
@@ -109,6 +144,50 @@ fn test_mdct_snr() -> bool {
             all_ok = false;
         }
     }
+    // Edge cases: silence, impulse, full-scale sine, NaN/Inf sanitization, mid/side energy conservation.
+    let n = 960usize;
+    let mut enc = CeltEncoder::new(1, FrameSize::Ms20, 128_000).expect("enc");
+    let mut dec = CeltDecoder::new(1, FrameSize::Ms20).expect("dec");
+    let silence = vec![0.0f32; n];
+    let mut impulse = vec![0.0f32; n];
+    impulse[0] = 0.9;
+    let full_sine: Vec<f32> = (0..n)
+        .map(|i| (2.0 * PI * 1000.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let mut non_finite = vec![0.0f32; n];
+    non_finite[0] = f32::NAN;
+    non_finite[1] = f32::INFINITY;
+    non_finite[2] = f32::NEG_INFINITY;
+    for signal in [&silence, &impulse, &full_sine, &non_finite] {
+        let pkt = enc.encode_packet(signal).expect("encode edge");
+        let pcm = dec.decode_packet(&pkt).expect("decode edge");
+        if pcm.iter().any(|v| !v.is_finite()) {
+            all_ok = false;
+        }
+    }
+    let left: Vec<f32> = (0..n).map(|i| (i as f32 * 0.03).sin()).collect();
+    let right: Vec<f32> = (0..n).map(|i| (i as f32 * 0.07 + 0.5).cos()).collect();
+    let mut mid = vec![0.0f32; n];
+    let mut side = vec![0.0f32; n];
+    stereo_to_mid_side(&left, &right, &mut mid, &mut side);
+    let e_lr: f64 = left
+        .iter()
+        .zip(right.iter())
+        .map(|(&l, &r)| (l as f64) * (l as f64) + (r as f64) * (r as f64))
+        .sum();
+    let e_ms: f64 = mid
+        .iter()
+        .zip(side.iter())
+        .map(|(&m, &s)| (m as f64) * (m as f64) + (s as f64) * (s as f64))
+        .sum();
+    let energy_ok = (e_lr - e_ms).abs() < 1e-3;
+    if !energy_ok {
+        all_ok = false;
+    }
+    println!(
+        "[mdct-edges] silence/impulse/full-scale/NaN-Inf/MS-energy: {}",
+        if all_ok { "PASS" } else { "FAIL" }
+    );
     all_ok
 }
 
@@ -192,11 +271,136 @@ fn test_celt_roundtrip() -> (bool, Vec<Vec<u8>>, u16) {
     )
 }
 
+fn verify_ffmpeg_corpus_file(path: &str, label: &str, expected_ch: u8) -> bool {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let pages = match parse_ogg_pages(&bytes) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("[ffmpeg-interop:{label}] FAIL parse_ogg_pages (CRC/header): {e}");
+            return false;
+        }
+    };
+    let packets = extract_ogg_packets(&pages);
+    if packets.len() < 3 {
+        return false;
+    }
+    let head = match OpusHead::parse(&packets[0]) {
+        Ok(h) => h,
+        Err(e) => {
+            println!("[ffmpeg-interop:{label}] FAIL OpusHead: {e}");
+            return false;
+        }
+    };
+    let tags = match OpusTags::parse(&packets[1]) {
+        Ok(t) => t,
+        Err(e) => {
+            println!("[ffmpeg-interop:{label}] FAIL OpusTags: {e}");
+            return false;
+        }
+    };
+    if head.channel_count != expected_ch {
+        println!(
+            "[ffmpeg-interop:{label}] FAIL channel mismatch: expected {expected_ch}, got {}",
+            head.channel_count
+        );
+        return false;
+    }
+    let mut dec = CeltDecoder::new(head.channel_count.clamp(1, 2) as usize, FrameSize::Ms20)
+        .expect("decoder");
+    let mut parsed_audio = 0usize;
+    let mut total_frames = 0usize;
+    for pkt in &packets[2..] {
+        match parse_packet(pkt) {
+            Ok(p) => {
+                if p.toc.config >= 32 || p.frames.is_empty() {
+                    return false;
+                }
+                parsed_audio += 1;
+                total_frames += p.frames.len();
+                let _ = dec.decode_packet(pkt);
+            }
+            Err(e) => {
+                println!("[ffmpeg-interop:{label}] FAIL packet parse: {e}");
+                return false;
+            }
+        }
+    }
+    println!(
+        "[ffmpeg-interop:{label}] {} pages (CRC ok), {} audio pkts ({} frames), ch={}, pre_skip={}, rate={}, vendor=\"{}\"",
+        pages.len(),
+        parsed_audio,
+        total_frames,
+        head.channel_count,
+        head.pre_skip,
+        head.input_sample_rate,
+        tags.vendor
+    );
+    parsed_audio > 0
+}
+
+fn test_multi_frame_and_ogg_edges() -> bool {
+    let f0 = [0x11u8, 0x22, 0x33, 0x44];
+    let f1 = [0x55u8, 0x66, 0x77, 0x88];
+    let f2 = [0x99u8, 0xAA];
+    let mut ok = true;
+    for (code, pkt) in [
+        (0u8, build_packet(31, false, &[&f0], false, 0).expect("p0")),
+        (
+            1,
+            build_packet(31, false, &[&f0, &f1], false, 0).expect("p1"),
+        ),
+        (
+            2,
+            build_packet(31, false, &[&f0, &f2], true, 0).expect("p2"),
+        ),
+        (
+            3,
+            build_packet(31, true, &[&f0, &f2, &f1], true, 300).expect("p3"),
+        ),
+    ] {
+        match parse_packet(&pkt) {
+            Ok(p) => {
+                if p.toc.frame_code != code || (code == 3 && p.padding_len != 300) {
+                    ok = false;
+                }
+            }
+            Err(_) => ok = false,
+        }
+    }
+    // Ogg lacing 255-byte continuation segments + bad CRC-32 rejection + invalid OpusHead.
+    let head = OpusHead::new(2, 312, 48_000).expect("head");
+    let tags = OpusTags::new("opusrs", vec![]);
+    let long_pkt = vec![0xFCu8; 510];
+    let mut ogg =
+        write_ogg_opus(&head, &tags, std::slice::from_ref(&long_pkt), 960, 0x4242).expect("ogg");
+    let pages = parse_ogg_pages(&ogg).expect("pages");
+    let extracted = extract_ogg_packets(&pages);
+    if extracted.len() != 3 || extracted[2] != long_pkt || pages[2].segments != vec![255, 255, 0] {
+        ok = false;
+    }
+    let last = ogg.len() - 1;
+    ogg[last] ^= 0x5A;
+    if parse_ogg_pages(&ogg).is_ok() {
+        ok = false;
+    }
+    if OpusHead::new(0, 0, 48_000).is_ok() || OpusHead::new(3, 0, 48_000).is_ok() {
+        ok = false;
+    }
+    println!(
+        "[packet-ogg-edges] codes 0/1/2/3+padding, 255-lacing, bad CRC-32, OpusHead: {}",
+        if ok { "PASS" } else { "FAIL" }
+    );
+    ok
+}
+
 fn test_ffmpeg_interop(encoded_packets: &[Vec<u8>], pre_skip: u16) -> bool {
     let mut ok = true;
 
-    // 1. Generate real libopus Ogg Opus file using FFmpeg 6.1.1
-    let status = Command::new("ffmpeg")
+    // 1. Generate real libopus Ogg Opus files using FFmpeg 6.1.1 (mono CBR + stereo VBR).
+    let mono_status = Command::new("ffmpeg")
         .args([
             "-y",
             "-loglevel",
@@ -209,55 +413,50 @@ fn test_ffmpeg_interop(encoded_packets: &[Vec<u8>], pre_skip: u16) -> bool {
             "libopus",
             "-b:a",
             "64k",
+            "-vbr",
+            "off",
             "-f",
             "ogg",
-            FFMPEG_OPUS_TMP,
+            FFMPEG_OPUS_MONO_TMP,
         ])
         .status();
-
-    match status {
+    match mono_status {
         Ok(s) if s.success() => {
-            let bytes = fs::read(FFMPEG_OPUS_TMP).expect("read libopus file");
-            let pages = parse_ogg_pages(&bytes).expect("parse libopus ogg pages");
-            let packets = extract_ogg_packets(&pages);
-            if packets.len() >= 3 {
-                let head = OpusHead::parse(&packets[0]).expect("parse libopus OpusHead");
-                let tags = OpusTags::parse(&packets[1]).expect("parse libopus OpusTags");
-                let mut dec =
-                    CeltDecoder::new(head.channel_count.clamp(1, 2) as usize, FrameSize::Ms20)
-                        .expect("decoder");
-                let mut parsed_audio = 0usize;
-                let mut total_frames = 0usize;
-                for pkt in &packets[2..] {
-                    if let Ok(p) = parse_packet(pkt) {
-                        parsed_audio += 1;
-                        total_frames += p.frames.len();
-                        let _ = dec.decode_packet(pkt);
-                    }
-                }
-                println!(
-                    "[ffmpeg-interop] parsed libopus Ogg: {} pages, {} audio pkts ({} frames), ch={}, pre_skip={}, rate={}, vendor=\"{}\"",
-                    pages.len(),
-                    parsed_audio,
-                    total_frames,
-                    head.channel_count,
-                    head.pre_skip,
-                    head.input_sample_rate,
-                    tags.vendor
-                );
-                if parsed_audio == 0 {
-                    ok = false;
-                }
-            } else {
-                ok = false;
-            }
+            ok &= verify_ffmpeg_corpus_file(FFMPEG_OPUS_MONO_TMP, "mono-cbr-64k", 1);
         }
-        _ => {
-            println!("[ffmpeg-interop] SKIP (ffmpeg unavailable or failed)");
-        }
+        _ => println!("[ffmpeg-interop:mono-cbr-64k] SKIP (ffmpeg unavailable)"),
     }
 
-    // 2. Write opusrs-encoded Ogg Opus stream and probe with ffprobe
+    let stereo_status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1",
+            "-ac",
+            "2",
+            "-c:a",
+            "libopus",
+            "-b:a",
+            "96k",
+            "-vbr",
+            "on",
+            "-f",
+            "ogg",
+            FFMPEG_OPUS_STEREO_VBR_TMP,
+        ])
+        .status();
+    match stereo_status {
+        Ok(s) if s.success() => {
+            ok &= verify_ffmpeg_corpus_file(FFMPEG_OPUS_STEREO_VBR_TMP, "stereo-vbr-96k", 2);
+        }
+        _ => println!("[ffmpeg-interop:stereo-vbr-96k] SKIP (ffmpeg unavailable)"),
+    }
+
+    // 2. Write opusrs-encoded Ogg Opus stream and probe with ffprobe.
     let head = OpusHead::new(1, pre_skip, 48_000).expect("OpusHead");
     let tags = OpusTags::new(
         "opusrs 0.1.0",
@@ -289,8 +488,9 @@ fn test_ffmpeg_interop(encoded_packets: &[Vec<u8>], pre_skip: u16) -> bool {
         }
     }
 
-    // Clean up temporary files
-    let _ = fs::remove_file(FFMPEG_OPUS_TMP);
+    // Clean up temporary files.
+    let _ = fs::remove_file(FFMPEG_OPUS_MONO_TMP);
+    let _ = fs::remove_file(FFMPEG_OPUS_STEREO_VBR_TMP);
     let _ = fs::remove_file(OPUSRS_OPUS_TMP);
     ok
 }
@@ -367,11 +567,12 @@ fn main() {
     let rc_ok = test_range_coder();
     let mdct_ok = test_mdct_snr();
     let (celt_ok, pkts, pre_skip) = test_celt_roundtrip();
+    let edges_ok = test_multi_frame_and_ogg_edges();
     let interop_ok = test_ffmpeg_interop(&pkts, pre_skip);
-    run_fuzz(30_000);
+    run_fuzz(40_000);
     run_benchmark();
 
-    if !(rc_ok && mdct_ok && celt_ok && interop_ok) {
+    if !(rc_ok && mdct_ok && celt_ok && edges_ok && interop_ok) {
         std::process::exit(1);
     }
     println!("[opusrs-diff-test] ALL CHECKS PASSED");

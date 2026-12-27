@@ -546,9 +546,12 @@ impl<'a> RangeDecoder<'a> {
         let mut window = self.end_window;
         let mut available = self.nend_bits;
         if available < bits {
-            while available <= 32 - EC_SYM_BITS {
+            while available <= 32 - EC_SYM_BITS && self.end_offs < self.storage {
                 window |= self.read_byte_from_end() << available;
                 available += EC_SYM_BITS;
+            }
+            if available < bits {
+                self.error = true;
             }
         }
         let mask = if bits == 32 {
@@ -664,5 +667,69 @@ mod tests {
         assert_eq!(ec_ilog(4), 3);
         assert_eq!(ec_ilog(255), 8);
         assert_eq!(ec_ilog(256), 9);
+    }
+
+    #[test]
+    fn uint_small_large_and_max_bound() {
+        let cases: &[(u32, u32)] = &[
+            (0, 1),
+            (0, 2),
+            (1, 2),
+            (254, 255),
+            (255, 256),
+            (256, 257),
+            (65_534, 65_535),
+            (1_000_000, 1_000_001),
+            (0, u32::MAX),
+            (u32::MAX / 2, u32::MAX),
+            (u32::MAX - 1, u32::MAX),
+        ];
+        for &(val, ft) in cases {
+            let mut enc = RangeEncoder::new(32);
+            enc.enc_uint(val, ft);
+            assert!(!enc.has_error(), "enc failed for val={val}, ft={ft}");
+            let data = enc.done();
+            let mut dec = RangeDecoder::new(&data);
+            assert_eq!(dec.dec_uint(ft), val, "mismatch for val={val}, ft={ft}");
+            assert!(!dec.has_error(), "dec failed for val={val}, ft={ft}");
+        }
+        // Invalid bounds must flag error without panicking.
+        let mut enc = RangeEncoder::new(8);
+        enc.enc_uint(0, 0);
+        assert!(enc.has_error());
+        let mut enc2 = RangeEncoder::new(8);
+        enc2.enc_uint(5, 5);
+        assert!(enc2.has_error());
+    }
+
+    #[test]
+    fn tail_collision_and_truncated_buffers() {
+        // Fill tiny 2-byte buffer with both range-coded symbols and raw tail bits.
+        let mut enc = RangeEncoder::new(2);
+        enc.enc_uint(123, 255);
+        enc.enc_uint(200, 255);
+        enc.enc_bits(0xDEAD, 16);
+        let _data = enc.done();
+        assert!(enc_has_no_panic_on_overflow());
+
+        // Zero-byte and one-byte packets must never panic on decode.
+        for buf in [&[][..], &[0x00][..], &[0xFF][..]] {
+            let mut dec = RangeDecoder::new(buf);
+            let _ = dec.dec_bit_logp(15);
+            let _ = dec.dec_uint(32);
+            let _ = dec.dec_bits(5);
+            let _ = dec.dec_uint(u32::MAX);
+        }
+    }
+
+    fn enc_has_no_panic_on_overflow() -> bool {
+        let mut enc = RangeEncoder::new(1);
+        for _ in 0..8 {
+            enc.enc_uint(250, 255);
+            enc.enc_bits(0xFF, 8);
+        }
+        let err = enc.has_error();
+        let out = enc.done();
+        err && out.len() == 1
     }
 }
