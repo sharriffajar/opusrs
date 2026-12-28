@@ -49,11 +49,12 @@ pub fn get_pulses(q: usize) -> usize {
 
 /// Converts a bit budget `b` (in Q3 `1/8`-bit units) to a pseudo-pulse index `q` using
 /// the RFC 6716 `cache_index50` / `cache_bits50` tables.
-fn bits2pulses(band: usize, lm_shifted: usize, bits: i32) -> usize {
+fn bits2pulses(band: usize, lm_shifted: usize, bits_in: i32) -> usize {
     let idx = CACHE_INDEX_50[lm_shifted * NB_BANDS + band];
     if idx < 0 {
         return 0;
     }
+    let bits = bits_in - 1;
     let base = idx as usize;
     let max_k = CACHE_BITS_50[base] as usize;
     let mut lo = 0usize;
@@ -440,11 +441,7 @@ fn quant_partition(
             enc.encode(fl, fl + fs, ft);
             (q * 16384) / qn
         } else {
-            if itheta_q14 > 8192 {
-                16384
-            } else {
-                0
-            }
+            0
         };
 
         let theta_bits = enc.tell_frac() - tell_before;
@@ -548,8 +545,16 @@ fn quant_partition(
         return c0 || c1;
     }
 
-    // Leaf PVQ encoding.
-    let q = bits2pulses(band, lm_shifted, b.min(remaining_bits));
+    // Leaf PVQ encoding (RFC 6716 Section 4.3.4 / bands.c quant_partition).
+    let mut q = bits2pulses(band, lm_shifted, b);
+    let mut cost = pulses2bits(band, lm_shifted, q);
+    let mut rem = remaining_bits - cost;
+    while rem < 0 && q > 0 {
+        rem += cost;
+        q -= 1;
+        cost = pulses2bits(band, lm_shifted, q);
+        rem -= cost;
+    }
     let k = get_pulses(q);
     if k == 0 {
         x.fill(0.0);
@@ -560,11 +565,6 @@ fn quant_partition(
         enc.enc_bits(sign, 1);
         x[0] = if sign != 0 { -1.0 } else { 1.0 };
         return true;
-    }
-    let cost = pulses2bits(band, lm_shifted, q);
-    if cost > remaining_bits {
-        x.fill(0.0);
-        return false;
     }
     exp_rotation(x, n, 1, 1, k, spread);
     let iy = pvq_search(x, k);
@@ -803,6 +803,7 @@ impl RfcCeltEncoder {
                     bits,
                     &mut enc,
                 );
+            let coded_bands = _coded_bands;
 
             // 11. Fine energy quantization (raw bits packed backwards from end of buffer).
             for i in 0..NB_BANDS {
@@ -833,30 +834,30 @@ impl RfcCeltEncoder {
             for i in 0..NB_BANDS {
                 let start = self.edges[i];
                 let end = self.edges[i + 1].min(RFC_FRAME_SIZE);
-                let tell_frac = enc.tell_frac();
-                let remaining = total_bits_q3 - tell_frac - 1;
-                if remaining <= 0 {
-                    break;
+                let tell = enc.tell_frac();
+                let remaining = total_bits_q3 - tell - 1;
+                let b = if i < coded_bands {
+                    let div = 3.min(coded_bands - i) as i32;
+                    let curr_balance = balance / div;
+                    (pulses[i] + curr_balance)
+                        .min(remaining + 1)
+                        .clamp(0, 16383)
+                } else {
+                    0
+                };
+                if b > 0 && remaining >= 0 {
+                    let _ = quant_partition(
+                        &mut self.coeffs_buf[start..end],
+                        i,
+                        LM as i32,
+                        b,
+                        spread,
+                        &mut enc,
+                        remaining,
+                    );
                 }
-                let mut b = pulses[i] + balance;
-                if b > remaining {
-                    b = remaining;
-                }
-                if i + 1 == NB_BANDS {
-                    b = remaining;
-                }
-                let band_start_tell = enc.tell_frac();
-                let _ = quant_partition(
-                    &mut self.coeffs_buf[start..end],
-                    i,
-                    LM as i32,
-                    b,
-                    spread,
-                    &mut enc,
-                    remaining,
-                );
-                let used = enc.tell_frac() - band_start_tell;
-                balance = (pulses[i] + balance - used).max(-16);
+                let after = enc.tell_frac();
+                balance += pulses[i] - (after - tell);
             }
 
             // 13. Final fine energy pass (2 passes by fine_priority).

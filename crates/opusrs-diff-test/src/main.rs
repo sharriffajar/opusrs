@@ -721,7 +721,8 @@ fn test_rfc6716_ffmpeg_decode() -> bool {
 
     let (ok1, _snr1, _r1, _p1) = measure_ffmpeg_decode("sine440-64k", &sine440, 64_000);
     let (ok2, _snr2, _r2, _p2) = measure_ffmpeg_decode("multitone-96k", &multitone, 96_000);
-    ok1 && ok2
+    let (ok3, _snr3, _r3, _p3) = measure_ffmpeg_decode("multitone-192k", &multitone, 192_000);
+    ok1 && ok2 && ok3
 }
 
 fn main() {
