@@ -6,7 +6,8 @@ pub use opusrs_core::{
     build_packet, celt_overlap_window, compute_snr_db, ebands_for_lm, extract_ogg_packets,
     mid_side_to_stereo, parse_ogg_pages, parse_packet, stereo_to_mid_side, write_ogg_opus,
     Bandwidth, CeltDecoder, CeltEncoder, CeltMdct, FrameSize, Mode, OggPage, OpusError, OpusHead,
-    OpusTags, ParsedPacket, RangeDecoder, RangeEncoder, Toc, CELT_OVERLAP, NB_BANDS_48K,
+    OpusTags, ParsedPacket, RangeDecoder, RangeEncoder, RfcCeltEncoder, Toc, CELT_OVERLAP,
+    NB_BANDS_48K, RFC_CELT_FB_20MS_MONO_CONFIG, RFC_FRAME_SIZE,
 };
 
 /// Library version string.

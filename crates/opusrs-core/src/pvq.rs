@@ -83,120 +83,135 @@ pub fn pvq_num_vectors(n: usize, k: usize) -> Option<u32> {
     u32::try_from(row[k]).ok()
 }
 
-/// Computes the full `V(m, j)` table for `m in 0..=n`, `j in 0..=k`.
-fn build_v_table(n: usize, k: usize) -> Option<Vec<Vec<u32>>> {
-    let mut v = vec![vec![0u32; k + 1]; n + 1];
-    if n == 0 {
-        return Some(v);
+/// Computes the next row of `U(m, j)` satisfying `u[j] = u_prev[j] + u_prev[j-1] + u[j-1]`.
+#[inline]
+fn cwrs_unext(u: &mut [u32], len: usize, mut ui0: u32) {
+    for j in 1..len {
+        let ui1 = u[j].wrapping_add(u[j - 1]).wrapping_add(ui0);
+        u[j - 1] = ui0;
+        ui0 = ui1;
     }
-    for row in v.iter_mut().skip(1) {
-        row[0] = 1;
+    u[len - 1] = ui0;
+}
+
+/// Computes the previous row of `U(m, j)` inverting `cwrs_unext`.
+#[inline]
+fn cwrs_uprev(u: &mut [u32], len: usize, mut ui0: u32) {
+    for j in 1..len {
+        let ui1 = u[j].wrapping_sub(u[j - 1]).wrapping_sub(ui0);
+        u[j - 1] = ui0;
+        ui0 = ui1;
     }
-    for slot in v[1].iter_mut().skip(1) {
-        *slot = 2;
+    u[len - 1] = ui0;
+}
+
+/// Computes row `n` of the RFC 6716 CWRS table `U(n, 0..=k+1)` and returns `V(n, k)`.
+fn cwrs_urow(n: usize, k: usize) -> Option<(Vec<u32>, u32)> {
+    if n < 2 || k == 0 {
+        return None;
     }
-    for m in 2..=n {
-        for j in 1..=k {
-            let val = (v[m - 1][j] as u64)
-                .checked_add(v[m][j - 1] as u64)
-                .and_then(|s| s.checked_add(v[m - 1][j - 1] as u64))?;
-            v[m][j] = u32::try_from(val).ok()?;
-        }
+    let total = pvq_num_vectors(n, k)?;
+    let len = k + 2;
+    let mut u = vec![0u32; len];
+    u[0] = 0;
+    u[1] = 1;
+    for (j, slot) in u.iter_mut().enumerate().skip(2) {
+        *slot = ((j as u32) << 1) - 1;
     }
-    Some(v)
+    for _ in 2..n {
+        cwrs_unext(&mut u[1..], k + 1, 1);
+    }
+    debug_assert_eq!(u[k].wrapping_add(u[k + 1]), total);
+    Some((u, total))
 }
 
 /// Encodes an integer pulse vector `y` of length `n` with L1 norm `k` into its
-/// unique combinadic index `(index, total)` where `total = V(n, k)`.
-///
-/// Follows the canonical lexicographical ordering by `(y[0] == 0, sign(y[0]), |y[0]|)`.
+/// unique RFC 6716 Section 4.3.4.2 CWRS combinadic index `(index, total)` where
+/// `total = V(n, k)`.
 pub fn cwrs_encode(y: &[i32], k: usize) -> Option<(u32, u32)> {
     let n = y.len();
-    let v = build_v_table(n, k)?;
-    let total = v[n][k];
-    if total == 0 {
-        return None;
+    if n == 0 {
+        return if k == 0 { Some((0, 1)) } else { None };
     }
-    // Verify L1 norm equals k.
     let norm: usize = y.iter().map(|&c| c.unsigned_abs() as usize).sum();
     if norm != k {
         return None;
     }
-
-    let mut idx = 0u64;
-    let mut rem = k;
-    for (pos, &val) in y.iter().enumerate() {
-        let m = n - pos;
-        if rem == 0 {
-            break;
-        }
-        if m == 1 {
-            // Only two possibilities: +rem (0) or -rem (1).
-            if val < 0 {
-                idx += 1;
-            }
-            break;
-        }
-        if val == 0 {
-            // y[pos] == 0 comes first: V(m - 1, rem) entries.
-            continue;
-        }
-        // Skip all vectors with y[pos] == 0.
-        idx += v[m - 1][rem] as u64;
-        let abs_val = val.unsigned_abs() as usize;
-        // Skip all vectors with 1 <= |y[pos]| < abs_val (each has 2 signs * V(m - 1, rem - t)).
-        for t in 1..abs_val {
-            idx += 2 * (v[m - 1][rem - t] as u64);
-        }
-        let sub_total = v[m - 1][rem - abs_val] as u64;
-        if val < 0 {
-            idx += sub_total;
-        }
-        rem -= abs_val;
+    if k == 0 {
+        return Some((0, 1));
     }
-    u32::try_from(idx).ok().map(|i| (i, total))
+    if n == 1 {
+        return Some((u32::from(y[0] < 0), 2));
+    }
+    let total = pvq_num_vectors(n, k)?;
+    let mut u = vec![0u32; k + 2];
+    u[0] = 0;
+    for (j, slot) in u.iter_mut().enumerate().skip(1) {
+        *slot = ((j as u32) << 1) - 1;
+    }
+    let mut acc_k = y[n - 1].unsigned_abs() as usize;
+    let mut idx = u32::from(y[n - 1] < 0);
+    let mut j = n - 2;
+    idx = idx.wrapping_add(u[acc_k]);
+    acc_k += y[j].unsigned_abs() as usize;
+    if y[j] < 0 {
+        idx = idx.wrapping_add(u[acc_k + 1]);
+    }
+    while j > 0 {
+        j -= 1;
+        cwrs_unext(&mut u, k + 2, 0);
+        idx = idx.wrapping_add(u[acc_k]);
+        acc_k += y[j].unsigned_abs() as usize;
+        if y[j] < 0 {
+            idx = idx.wrapping_add(u[acc_k + 1]);
+        }
+    }
+    debug_assert_eq!(u[acc_k].wrapping_add(u[acc_k + 1]), total);
+    Some((idx, total))
 }
 
-/// Decodes a combinadic index `idx` in `0..V(n, k)` back into its unique length-`n`
-/// pulse vector `y` with L1 norm `k`.
+/// Decodes an RFC 6716 Section 4.3.4.2 CWRS index `idx` in `0..V(n, k)` back into
+/// its unique length-`n` pulse vector `y` with L1 norm `k`.
 pub fn cwrs_decode(n: usize, k: usize, mut idx: u32) -> Option<Vec<i32>> {
-    let v = build_v_table(n, k)?;
-    let total = v[n][k];
-    if total == 0 || idx >= total {
+    if n == 0 {
+        return if k == 0 && idx == 0 {
+            Some(Vec::new())
+        } else {
+            None
+        };
+    }
+    if k == 0 {
+        return if idx == 0 { Some(vec![0i32; n]) } else { None };
+    }
+    if n == 1 {
+        return if idx < 2 {
+            Some(vec![if idx == 0 { k as i32 } else { -(k as i32) }])
+        } else {
+            None
+        };
+    }
+    let (mut u, total) = cwrs_urow(n, k)?;
+    if idx >= total {
         return None;
     }
     let mut y = vec![0i32; n];
     let mut rem = k;
-    for (pos, slot) in y.iter_mut().enumerate() {
-        let m = n - pos;
-        if rem == 0 {
-            break;
+    for slot in &mut y {
+        let mut p = u[rem + 1];
+        let neg = idx >= p;
+        if neg {
+            idx -= p;
         }
-        if m == 1 {
-            *slot = if idx == 0 { rem as i32 } else { -(rem as i32) };
-            break;
+        let yj_start = rem;
+        p = u[rem];
+        while p > idx {
+            rem -= 1;
+            p = u[rem];
         }
-        let zero_count = v[m - 1][rem];
-        if idx < zero_count {
-            *slot = 0;
-            continue;
-        }
-        idx -= zero_count;
-        for t in 1..=rem {
-            let sub = v[m - 1][rem - t];
-            let pair = sub.saturating_mul(2);
-            if idx < pair {
-                if idx < sub {
-                    *slot = t as i32;
-                } else {
-                    *slot = -(t as i32);
-                    idx -= sub;
-                }
-                rem -= t;
-                break;
-            }
-            idx -= pair;
-        }
+        idx -= p;
+        let mag = (yj_start - rem) as i32;
+        *slot = if neg { -mag } else { mag };
+        cwrs_uprev(&mut u, rem + 2, 0);
     }
     Some(y)
 }

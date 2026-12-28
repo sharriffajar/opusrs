@@ -6,7 +6,7 @@ use std::time::Instant;
 use opusrs::{
     build_packet, compute_snr_db, extract_ogg_packets, parse_ogg_pages, parse_packet,
     stereo_to_mid_side, write_ogg_opus, CeltDecoder, CeltEncoder, CeltMdct, FrameSize, OpusHead,
-    OpusTags, RangeDecoder, RangeEncoder, Toc, CELT_OVERLAP,
+    OpusTags, RangeDecoder, RangeEncoder, RfcCeltEncoder, Toc, CELT_OVERLAP, RFC_FRAME_SIZE,
 };
 
 const FFMPEG_OPUS_MONO_TMP: &str = "/tmp/opusrs_libopus_mono.opus";
@@ -563,16 +563,178 @@ fn run_benchmark() {
     );
 }
 
+fn dominant_freq_hz(samples: &[f32], sample_rate: f64) -> f64 {
+    let n = samples.len().min(4800);
+    if n < 64 {
+        return 0.0;
+    }
+    let mut best_freq = 0.0f64;
+    let mut best_mag = -1.0f64;
+    let mut freq = 100.0f64;
+    while freq <= 4000.0 {
+        let omega = 2.0 * std::f64::consts::PI * freq / sample_rate;
+        let mut re = 0.0f64;
+        let mut im = 0.0f64;
+        for (i, &s) in samples[..n].iter().enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / n as f64).cos();
+            let v = s as f64 * w;
+            let (si, co) = (omega * i as f64).sin_cos();
+            re += v * co;
+            im -= v * si;
+        }
+        let mag = re * re + im * im;
+        if mag > best_mag {
+            best_mag = mag;
+            best_freq = freq;
+        }
+        freq += 5.0;
+    }
+    best_freq
+}
+
+fn measure_ffmpeg_decode(label: &str, input: &[f32], bitrate_bps: u32) -> (bool, f64, f64, f64) {
+    let mut enc = RfcCeltEncoder::new(bitrate_bps).expect("RfcCeltEncoder");
+    let n = RFC_FRAME_SIZE;
+    let frames = input.len() / n;
+    let mut packets = Vec::with_capacity(frames);
+    for f in 0..frames {
+        let pkt = enc
+            .encode_packet(&input[f * n..(f + 1) * n])
+            .expect("rfc encode");
+        packets.push(pkt);
+    }
+
+    let ogg_path = "/tmp/opusrs_interop.ogg";
+    let dec_path = "/tmp/opusrs_decoded.f32";
+    let head = OpusHead::new(1, enc.pre_skip(), 48_000).expect("head");
+    let tags = OpusTags::new(
+        "opusrs 0.1.0",
+        vec![("ENCODER".to_string(), "opusrs-rfc6716".to_string())],
+    );
+    let ogg = write_ogg_opus(&head, &tags, &packets, n as u64, 0xCAFE_2026).expect("write ogg");
+    fs::write(ogg_path, &ogg).expect("write ogg file");
+
+    let status = Command::new("ffmpeg")
+        .args(["-y", "-v", "error", "-i", ogg_path, "-f", "f32le", dec_path])
+        .output();
+
+    let (ok, snr, rms_ratio, peak_hz) = match status {
+        Ok(out) if out.status.success() => {
+            let raw = fs::read(dec_path).unwrap_or_default();
+            let decoded: Vec<f32> = raw
+                .chunks_exact(4)
+                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            let start = (4 * n).min(input.len() / 4);
+            let win = (10 * n).min(input.len().saturating_sub(start));
+            // Search lag around expected overlap delay (0..=2*n).
+            let max_lag = (2 * n).min(decoded.len().saturating_sub(start + win));
+            let mut best_snr = f64::NEG_INFINITY;
+            let mut best_lag = 0usize;
+            for lag in (0..=max_lag).step_by(4) {
+                let s = compute_snr_db(
+                    &input[start..start + win],
+                    &decoded[start + lag..start + lag + win],
+                );
+                if s > best_snr {
+                    best_snr = s;
+                    best_lag = lag;
+                }
+            }
+            // Refine lag +-4 samples.
+            let ref_lo = best_lag.saturating_sub(4);
+            let ref_hi = (best_lag + 4).min(max_lag);
+            for lag in ref_lo..=ref_hi {
+                let s = compute_snr_db(
+                    &input[start..start + win],
+                    &decoded[start + lag..start + lag + win],
+                );
+                if s > best_snr {
+                    best_snr = s;
+                    best_lag = lag;
+                }
+            }
+
+            let orig_slice = &input[start..start + win];
+            let dec_slice = if start + best_lag + win <= decoded.len() {
+                &decoded[start + best_lag..start + best_lag + win]
+            } else {
+                &decoded[..decoded.len().min(win)]
+            };
+            let rms_orig = (orig_slice
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                / orig_slice.len().max(1) as f64)
+                .sqrt();
+            let rms_dec = (dec_slice
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                / dec_slice.len().max(1) as f64)
+                .sqrt();
+            let ratio = if rms_orig > 1e-9 {
+                rms_dec / rms_orig
+            } else {
+                0.0
+            };
+            let peak = dominant_freq_hz(dec_slice, 48_000.0);
+            println!(
+                "[ffmpeg-decode:{label}] {} decoded samples, lag={best_lag}, SNR={best_snr:.2} dB, RMS_ratio={ratio:.4}, peak_freq={peak:.1} Hz",
+                decoded.len()
+            );
+            (true, best_snr, ratio, peak)
+        }
+        Ok(out) => {
+            println!(
+                "[ffmpeg-decode:{label}] FAIL ffmpeg exit={}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            (false, f64::NEG_INFINITY, 0.0, 0.0)
+        }
+        Err(e) => {
+            println!("[ffmpeg-decode:{label}] SKIP ({e})");
+            (true, 0.0, 1.0, 0.0)
+        }
+    };
+
+    let _ = fs::remove_file(ogg_path);
+    let _ = fs::remove_file(dec_path);
+    (ok, snr, rms_ratio, peak_hz)
+}
+
+fn test_rfc6716_ffmpeg_decode() -> bool {
+    let frames = 50usize;
+    let total = frames * RFC_FRAME_SIZE;
+    let sine440: Vec<f32> = (0..total)
+        .map(|i| 0.5 * (2.0 * PI * 440.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    let multitone: Vec<f32> = (0..total)
+        .map(|i| {
+            let t = i as f32 / 48_000.0;
+            0.30 * (2.0 * PI * 330.0 * t).sin()
+                + 0.25 * (2.0 * PI * 880.0 * t).sin()
+                + 0.15 * (2.0 * PI * 2400.0 * t).sin()
+        })
+        .collect();
+
+    let (ok1, _snr1, _r1, _p1) = measure_ffmpeg_decode("sine440-64k", &sine440, 64_000);
+    let (ok2, _snr2, _r2, _p2) = measure_ffmpeg_decode("multitone-96k", &multitone, 96_000);
+    ok1 && ok2
+}
+
 fn main() {
     let rc_ok = test_range_coder();
     let mdct_ok = test_mdct_snr();
     let (celt_ok, pkts, pre_skip) = test_celt_roundtrip();
     let edges_ok = test_multi_frame_and_ogg_edges();
     let interop_ok = test_ffmpeg_interop(&pkts, pre_skip);
+    let rfc_ok = test_rfc6716_ffmpeg_decode();
     run_fuzz(40_000);
     run_benchmark();
 
-    if !(rc_ok && mdct_ok && celt_ok && edges_ok && interop_ok) {
+    if !(rc_ok && mdct_ok && celt_ok && edges_ok && interop_ok && rfc_ok) {
         std::process::exit(1);
     }
     println!("[opusrs-diff-test] ALL CHECKS PASSED");

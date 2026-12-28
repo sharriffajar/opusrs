@@ -11,6 +11,8 @@ pub mod error;
 pub mod ogg;
 pub mod pvq;
 pub mod range;
+pub mod rfc_celt;
+pub mod tables;
 pub mod toc;
 
 pub use celt::{
@@ -29,6 +31,7 @@ pub use pvq::{
     TF_SELECT_TABLE, TRIM_ICDF,
 };
 pub use range::{ec_ilog, RangeDecoder, RangeEncoder};
+pub use rfc_celt::{get_pulses, RfcCeltEncoder, RFC_CELT_FB_20MS_MONO_CONFIG, RFC_FRAME_SIZE};
 pub use toc::{
     build_packet, decode_opus_len, encode_opus_len, parse_packet, Bandwidth, FrameSize, Mode,
     ParsedPacket, Toc, CONFIG_TABLE, MAX_FRAMES_PER_PACKET, MAX_FRAME_BYTES,
