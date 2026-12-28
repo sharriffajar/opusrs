@@ -77,19 +77,7 @@ impl RangeEncoder {
 
     /// Current fractional bit count in 1/8-bit units (RFC 6716 `ec_tell_frac`).
     pub fn tell_frac(&self) -> i32 {
-        let nbits = self.nbits_total << 3;
-        let mut l = ec_ilog(self.rng) as i32;
-        let mut r = self.rng >> (l - 16).max(0);
-        if l < 16 {
-            r = self.rng << (16 - l);
-        }
-        for _ in 0..3 {
-            r = (r.wrapping_mul(r)) >> 15;
-            let b = r >> 16;
-            l = (l << 1) | b as i32;
-            r >>= b;
-        }
-        nbits - l
+        tell_frac_impl(self.nbits_total, self.rng)
     }
 
     /// Number of remaining whole bits available in the packet buffer.
@@ -274,6 +262,45 @@ impl RangeEncoder {
         }
     }
 
+    /// Encodes a signed integer using the RFC 6716 Section 4.1.4 Laplace probability model.
+    ///
+    /// Returns the (possibly clamped) value that was actually encoded.
+    pub fn enc_laplace(&mut self, value: i32, mut fs: u32, decay: i32) -> i32 {
+        let mut val = value;
+        let mut fl = 0u32;
+        if val != 0 {
+            let s = -(i32::from(val < 0));
+            val = (val + s) ^ s;
+            fl = fs;
+            fs = laplace_get_freq1(fs, decay);
+            let mut i = 1i32;
+            while fs > 0 && i < val {
+                fs *= 2;
+                fl += fs + 2 * LAPLACE_MINP;
+                fs = ((fs as i64 * decay as i64) >> 15) as u32;
+                i += 1;
+            }
+            let encoded = if fs == 0 {
+                let mut ndi_max =
+                    (32768i32 - fl as i32 + LAPLACE_MINP as i32 - 1) >> LAPLACE_LOG_MINP;
+                ndi_max = (ndi_max - s) >> 1;
+                let di = (val - i).min(ndi_max - 1).max(0);
+                fl = (fl as i32 + (2 * di + 1 + s) * LAPLACE_MINP as i32) as u32;
+                fs = LAPLACE_MINP.min(32768u32.saturating_sub(fl));
+                (i + di + s) ^ s
+            } else {
+                fs += LAPLACE_MINP;
+                fl += fs & (!s as u32);
+                value
+            };
+            self.encode_bin(fl, (fl + fs).min(32768), 15);
+            encoded
+        } else {
+            self.encode_bin(fl, (fl + fs).min(32768), 15);
+            0
+        }
+    }
+
     /// Finalizes the range coder and returns the fixed-size packet buffer.
     ///
     /// If the caller wants a minimally sized packet buffer, use `done_trimmed`.
@@ -372,7 +399,6 @@ impl<'a> RangeDecoder<'a> {
             ext: 0,
             error: false,
         };
-        dec.nbits_total = EC_CODE_BITS as i32 + 1 - (EC_CODE_BITS as i32 - EC_CODE_EXTRA as i32);
         dec.rem = dec.read_byte();
         dec.val = dec
             .rng
@@ -392,6 +418,12 @@ impl<'a> RangeDecoder<'a> {
     #[inline]
     pub fn tell(&self) -> i32 {
         self.nbits_total - ec_ilog(self.rng) as i32
+    }
+
+    /// Current fractional bit count in 1/8-bit units (RFC 6716 `ec_tell_frac`).
+    #[inline]
+    pub fn tell_frac(&self) -> i32 {
+        tell_frac_impl(self.nbits_total, self.rng)
     }
 
     /// Total buffer length in bits.
@@ -596,6 +628,69 @@ impl<'a> RangeDecoder<'a> {
             s
         }
     }
+
+    /// Decodes a signed integer using the RFC 6716 Section 4.1.4 Laplace probability model.
+    pub fn dec_laplace(&mut self, mut fs: u32, decay: i32) -> i32 {
+        let mut val = 0i32;
+        let mut fl = 0u32;
+        let fm = self.decode_bin(15);
+        if fm >= fs {
+            val += 1;
+            fl = fs;
+            fs = laplace_get_freq1(fs, decay) + LAPLACE_MINP;
+            while fs > LAPLACE_MINP && fm >= fl + 2 * fs {
+                fs *= 2;
+                fl += fs;
+                fs = (((fs - 2 * LAPLACE_MINP) as i64 * decay as i64) >> 15) as u32;
+                fs += LAPLACE_MINP;
+                val += 1;
+            }
+            if fs <= LAPLACE_MINP {
+                let di = ((fm - fl) >> (LAPLACE_LOG_MINP + 1)) as i32;
+                val += di;
+                fl += (2 * di as u32) * LAPLACE_MINP;
+            }
+            if fm < fl + fs {
+                val = -val;
+            } else {
+                fl += fs;
+            }
+        }
+        self.update(fl, (fl + fs).min(32768), 32768);
+        val
+    }
+}
+
+const LAPLACE_LOG_MINP: u32 = 0;
+const LAPLACE_MINP: u32 = 1 << LAPLACE_LOG_MINP;
+const LAPLACE_NMIN: u32 = 16;
+
+#[inline]
+fn laplace_get_freq1(fs0: u32, decay: i32) -> u32 {
+    let ft = 32768i32 - (LAPLACE_MINP * (2 * LAPLACE_NMIN)) as i32 - fs0 as i32;
+    if ft <= 0 {
+        return 0;
+    }
+    ((ft as i64 * (16384 - decay) as i64) >> 15).max(0) as u32
+}
+
+/// Shared RFC 6716 `ec_tell_frac` implementation using unsigned 32-bit squaring.
+#[inline]
+fn tell_frac_impl(nbits_total: i32, rng: u32) -> i32 {
+    let nbits = nbits_total << 3;
+    let mut l = ec_ilog(rng) as i32;
+    let mut r: u32 = if l >= 16 {
+        rng >> (l - 16)
+    } else {
+        rng << (16 - l)
+    };
+    for _ in 0..3 {
+        r = r.wrapping_mul(r) >> 15;
+        let b = r >> 16;
+        l = (l << 1) | b as i32;
+        r >>= b;
+    }
+    nbits - l
 }
 
 #[cfg(test)]
@@ -731,5 +826,94 @@ mod tests {
         let err = enc.has_error();
         let out = enc.done();
         err && out.len() == 1
+    }
+
+    #[test]
+    fn tell_and_tell_frac_match_encoder_and_decoder() {
+        let mut enc = RangeEncoder::new(128);
+        let mut enc_tells = Vec::new();
+        let mut enc_fracs = Vec::new();
+
+        enc_tells.push(enc.tell());
+        enc_fracs.push(enc.tell_frac());
+
+        enc.enc_bit_logp(0, 15);
+        enc_tells.push(enc.tell());
+        enc_fracs.push(enc.tell_frac());
+
+        enc.enc_bit_logp(1, 3);
+        enc_tells.push(enc.tell());
+        enc_fracs.push(enc.tell_frac());
+
+        let icdf: [u8; 4] = [25, 23, 2, 0];
+        enc.enc_icdf(2, &icdf, 5);
+        enc_tells.push(enc.tell());
+        enc_fracs.push(enc.tell_frac());
+
+        enc.enc_uint(42, 129);
+        enc_tells.push(enc.tell());
+        enc_fracs.push(enc.tell_frac());
+
+        enc.enc_bits(0b101, 3);
+        enc_tells.push(enc.tell());
+        enc_fracs.push(enc.tell_frac());
+
+        let data = enc.done();
+        let mut dec = RangeDecoder::new(&data);
+
+        assert_eq!(dec.tell(), enc_tells[0]);
+        assert_eq!(dec.tell_frac(), enc_fracs[0]);
+
+        assert_eq!(dec.dec_bit_logp(15), 0);
+        assert_eq!(dec.tell(), enc_tells[1]);
+        assert_eq!(dec.tell_frac(), enc_fracs[1]);
+
+        assert_eq!(dec.dec_bit_logp(3), 1);
+        assert_eq!(dec.tell(), enc_tells[2]);
+        assert_eq!(dec.tell_frac(), enc_fracs[2]);
+
+        assert_eq!(dec.dec_icdf(&icdf, 5), 2);
+        assert_eq!(dec.tell(), enc_tells[3]);
+        assert_eq!(dec.tell_frac(), enc_fracs[3]);
+
+        assert_eq!(dec.dec_uint(129), 42);
+        assert_eq!(dec.tell(), enc_tells[4]);
+        assert_eq!(dec.tell_frac(), enc_fracs[4]);
+
+        assert_eq!(dec.dec_bits(3), 0b101);
+        assert_eq!(dec.tell(), enc_tells[5]);
+        assert_eq!(dec.tell_frac(), enc_fracs[5]);
+        assert!(!dec.has_error());
+    }
+
+    #[test]
+    fn laplace_encode_decode_round_trip() {
+        let mut enc = RangeEncoder::new(256);
+        let params: &[(i32, u32, i32)] = &[
+            (0, 72 << 7, 127 << 6),
+            (1, 72 << 7, 127 << 6),
+            (-1, 72 << 7, 127 << 6),
+            (2, 65 << 7, 129 << 6),
+            (-3, 66 << 7, 128 << 6),
+            (7, 50 << 7, 160 << 6),
+            (-12, 40 << 7, 180 << 6),
+            (15, 118 << 7, 126 << 6),
+            (-15, 118 << 7, 126 << 6),
+            (0, 120 << 7, 120 << 6),
+        ];
+        let mut expected = Vec::new();
+        for &(val, fs, decay) in params {
+            let actual = enc.enc_laplace(val, fs, decay);
+            expected.push((actual, fs, decay));
+        }
+        assert!(!enc.has_error());
+        let data = enc.done();
+
+        let mut dec = RangeDecoder::new(&data);
+        for (exp, fs, decay) in expected {
+            let got = dec.dec_laplace(fs, decay);
+            assert_eq!(got, exp, "Laplace mismatch for fs={fs}, decay={decay}");
+        }
+        assert!(!dec.has_error());
     }
 }

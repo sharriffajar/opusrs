@@ -9,6 +9,7 @@
 pub mod celt;
 pub mod error;
 pub mod ogg;
+pub mod pvq;
 pub mod range;
 pub mod toc;
 
@@ -20,6 +21,12 @@ pub use error::OpusError;
 pub use ogg::{
     extract_ogg_packets, ogg_crc32, parse_ogg_pages, write_ogg_opus, write_ogg_page, OggPage,
     OpusHead, OpusTags,
+};
+pub use pvq::{
+    cwrs_decode, cwrs_encode, decode_pulses, encode_pulses, exp_rotation, pvq_normalize,
+    pvq_num_vectors, pvq_search, BETA_COEF_Q15, E_MEANS, PRED_COEF_Q15, SMALL_ENERGY_ICDF,
+    SPREAD_AGGRESSIVE, SPREAD_ICDF, SPREAD_LIGHT, SPREAD_NONE, SPREAD_NORMAL, TAPSET_ICDF,
+    TF_SELECT_TABLE, TRIM_ICDF,
 };
 pub use range::{ec_ilog, RangeDecoder, RangeEncoder};
 pub use toc::{

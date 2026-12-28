@@ -14,7 +14,8 @@ pub const NB_BANDS_48K: usize = 21;
 /// Overlap length in samples at 48 kHz (2.5 ms).
 pub const CELT_OVERLAP: usize = 120;
 
-/// RFC 6716 48 kHz critical-band boundaries for 5 ms (`lm = 1`, 240 MDCT bins).
+/// RFC 6716 48 kHz critical-band boundaries for 2.5 ms (`lm = 0`, 120 MDCT bins).
+/// For larger frame sizes `lm` in `0..=3`, each edge scales by `1 << lm` (e.g. `0..800` for 20 ms).
 pub const EBAND_5MS: [usize; NB_BANDS_48K + 1] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 14, 16, 20, 24, 28, 34, 40, 48, 60, 78, 100,
 ];
@@ -22,15 +23,11 @@ pub const EBAND_5MS: [usize; NB_BANDS_48K + 1] = [
 /// Returns the 22 monotonically increasing band edges (21 bands) for a 48 kHz CELT frame
 /// of size `N = 120 << lm` (`lm` in `0..=3`).
 pub fn ebands_for_lm(lm: usize) -> [usize; NB_BANDS_48K + 1] {
-    let n = CELT_OVERLAP << lm.min(3);
+    let shift = lm.min(3);
+    let n = CELT_OVERLAP << shift;
     let mut edges = [0usize; NB_BANDS_48K + 1];
     for (i, &e5) in EBAND_5MS.iter().enumerate() {
-        let scaled = if lm == 0 {
-            e5.div_ceil(2)
-        } else {
-            e5 << (lm - 1)
-        };
-        edges[i] = scaled.min(n);
+        edges[i] = (e5 << shift).min(n);
     }
     edges[0] = 0;
     edges[NB_BANDS_48K] = edges[NB_BANDS_48K].max(edges[NB_BANDS_48K - 1]).min(n);
@@ -1112,6 +1109,14 @@ mod tests {
             let sum_sq = w[i] * w[i] + w[CELT_OVERLAP - 1 - i] * w[CELT_OVERLAP - 1 - i];
             assert!((sum_sq - 1.0).abs() < 1e-5, "failed at {i}: {sum_sq}");
         }
+    }
+
+    #[test]
+    fn ebands_scale_to_full_20khz_for_all_lm() {
+        assert_eq!(ebands_for_lm(0)[NB_BANDS_48K], 100);
+        assert_eq!(ebands_for_lm(1)[NB_BANDS_48K], 200);
+        assert_eq!(ebands_for_lm(2)[NB_BANDS_48K], 400);
+        assert_eq!(ebands_for_lm(3)[NB_BANDS_48K], 800);
     }
 
     #[test]
